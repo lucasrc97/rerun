@@ -57,6 +57,10 @@ Copy `steam_api64.dll` from the `steamworks-sys` build output next to the two ex
 
 Design screenshots of every main screen: `scripts/design-shots.sh <output-folder>`.
 
+## Download
+
+Windows builds are on the [Releases](https://github.com/lucasrc97/rerun/releases) page. They are not code-signed: Windows SmartScreen may warn on first run; choose "More info", then "Run anyway".
+
 ## License
 
-Not decided yet.
+No license has been chosen yet, so all rights are reserved. The release archive includes the notices of the open-source crates rerun uses.
