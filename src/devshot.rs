@@ -2,7 +2,8 @@
 //!
 //! Env vars: HANGAR_SHOT=<out.png>, HANGAR_THEME=light|dark, HANGAR_LANG=en|pt,
 //! HANGAR_TAB=files|achievements|stats, HANGAR_PREVIEW=loading|nosteam|error|empty,
-//! HANGAR_GAME=<index>, HANGAR_DIALOG=delete|apply|settings|restart, HANGAR_SELECT=1.
+//! HANGAR_GAME=<index>, HANGAR_DIALOG=delete|apply|settings|restart, HANGAR_SELECT=1,
+//! HANGAR_RESTART_HINT=1, HANGAR_SIZE=<w>x<h>.
 
 use eframe::egui;
 
@@ -63,6 +64,9 @@ impl DevShot {
             for (id, orig) in ids {
                 app.stage_achievement(&id, orig, !orig);
             }
+        }
+        if var("HANGAR_RESTART_HINT") == "1" {
+            app.restart_hint = app.current_game().map(|g| g.app_id);
         }
         app.dialog = match var("HANGAR_DIALOG").as_str() {
             "delete" => Some(Dialog::Delete),

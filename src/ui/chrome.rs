@@ -15,7 +15,7 @@ impl HangarApp {
         ui.horizontal_centered(|ui| {
             ui.label(
                 RichText::new(icon::GAME_CONTROLLER)
-                    .size(20.0)
+                    .size(crate::theme::font::ICON_BRAND)
                     .color(p.primary),
             );
             ui.label(widgets::headline_md("Hangar"));

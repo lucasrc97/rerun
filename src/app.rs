@@ -38,6 +38,8 @@ pub struct Settings {
     pub lang: Option<Lang>,
     pub theme: ThemeChoice,
     pub auto_debug_on_start: bool,
+    /// Offer (checked by default) to restart Steam after deleting or forgetting files.
+    pub restart_after_file_changes: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             lang: None,
             theme: ThemeChoice::System,
             auto_debug_on_start: false,
+            restart_after_file_changes: true,
         }
     }
 }
@@ -133,6 +136,10 @@ pub struct HangarApp {
     pub file_search: String,
     pub file_view: FileView,
     pub file_selection: BTreeSet<String>,
+    /// Width of the file action buttons, measured each frame for the toolbar layout.
+    pub file_actions_w: f32,
+    /// Width of the refresh button and view switch, measured each frame.
+    pub file_filters_fixed_w: f32,
 
     pub ach_search: String,
     pub ach_filter: AchFilter,
@@ -144,6 +151,10 @@ pub struct HangarApp {
     pub pending_stats: BTreeMap<String, StatValue>,
 
     pub dialog: Option<Dialog>,
+    /// App ID whose files tab shows the "restart Steam to finish" banner.
+    pub restart_hint: Option<u32>,
+    /// The restart checkbox of the open Delete or Forget dialog; saved only on confirm.
+    pub dialog_restart: bool,
     /// The dialog last drawn and the frame it opened on, to ignore the key that opened it.
     pub dialog_opened: Option<(Dialog, u64)>,
     pub toasts: Vec<Toast>,
@@ -184,12 +195,16 @@ impl HangarApp {
             file_search: String::new(),
             file_view: FileView::Table,
             file_selection: BTreeSet::new(),
+            file_actions_w: 520.0,
+            file_filters_fixed_w: 260.0,
             ach_search: String::new(),
             ach_filter: AchFilter::All,
             ach_sort: AchSort::Name,
             pending_ach: BTreeMap::new(),
             pending_stats: BTreeMap::new(),
             dialog: None,
+            restart_hint: None,
+            dialog_restart: true,
             dialog_opened: None,
             toasts: Vec::new(),
             focus_search: false,

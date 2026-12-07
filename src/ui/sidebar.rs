@@ -12,7 +12,7 @@ impl HangarApp {
         let s = self.s();
         ui.label(widgets::headline_md(s.library));
         ui.add_space(space::XS);
-        let width = ui.available_width() - 48.0;
+        let width = ui.available_width();
         widgets::search_field(
             ui,
             &mut self.game_search,

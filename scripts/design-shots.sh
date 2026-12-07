@@ -13,6 +13,8 @@ shot achievements-light HANGAR_TAB=achievements HANGAR_SELECT=1
 shot achievements-dark-pt HANGAR_TAB=achievements HANGAR_THEME=dark HANGAR_LANG=pt HANGAR_SELECT=1
 shot stats-light-pt HANGAR_TAB=stats HANGAR_LANG=pt
 shot delete-dialog HANGAR_SELECT=1 HANGAR_DIALOG=delete
+shot delete-dialog-dark-pt HANGAR_SELECT=1 HANGAR_DIALOG=delete HANGAR_LANG=pt HANGAR_THEME=dark
+shot restart-banner-pt HANGAR_RESTART_HINT=1 HANGAR_LANG=pt
 shot settings-dark-pt HANGAR_THEME=dark HANGAR_DIALOG=settings HANGAR_LANG=pt
 shot steam-not-running HANGAR_PREVIEW=nosteam
 shot empty-game-dark HANGAR_PREVIEW=empty HANGAR_THEME=dark

@@ -248,7 +248,13 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
-/// Search box with a leading icon. `focus` requests keyboard focus once.
+/// Narrowest a search field can be.
+pub fn search_field_min_w() -> f32 {
+    size::FIELD_TEXT_MIN_W + size::FIELD_ICONS_W + 2.0 * space::SM
+}
+
+/// Search box with a leading icon. `width` is the whole field, frame included.
+/// `focus` requests keyboard focus once.
 pub fn search_field(
     ui: &mut Ui,
     text: &mut String,
@@ -258,19 +264,25 @@ pub fn search_field(
     clear_name: &str,
 ) -> Response {
     let p = pal(ui);
+    let text_w = (width - size::FIELD_ICONS_W - 2.0 * space::SM).max(size::FIELD_TEXT_MIN_W);
     let inner = Frame::new()
         .fill(p.surface_sunken)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CornerRadius::same(radius::SM))
-        .inner_margin(Margin::symmetric(space::SM as i8, 1))
+        .inner_margin(Margin::symmetric(space::SM as i8, 0))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // One fixed-height row, everything centered on the same line.
+            let row = Vec2::new(text_w + size::FIELD_ICONS_W, size::FIELD_H);
+            ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_height(size::FIELD_H);
                 ui.label(RichText::new(icon::MAGNIFYING_GLASS).color(p.on_surface_muted));
                 let edit = egui::TextEdit::singleline(text)
                     .hint_text(hint)
                     .frame(Frame::NONE)
-                    .margin(Margin::symmetric(0, 4))
-                    .desired_width(width);
+                    .margin(Margin::ZERO)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .min_size(Vec2::new(0.0, size::FIELD_H))
+                    .desired_width(text_w);
                 let r = ui.add(edit);
                 if focus {
                     r.request_focus();

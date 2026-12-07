@@ -7,14 +7,13 @@ use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
 
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{Dialog, FileView, HangarApp, ToastKind};
+use crate::app::{Dialog, FileView, HangarApp};
 use crate::i18n::{self, Strings};
 use crate::model::{CloudFile, SyncState};
 use crate::steam::SteamState;
-use crate::theme::{Palette, space};
+use crate::theme::{Palette, font, size, space};
 
 const ROW_H: f32 = 30.0;
-const TOOLBAR_ONE_ROW_W: f32 = 900.0;
 const SHOW_ROOT_W: f32 = 780.0;
 
 pub(crate) fn sync_badge(
@@ -89,11 +88,53 @@ impl HangarApp {
             .retain(|path| visible.iter().any(|f| &f.path == path));
         let selected_n = self.file_selection.len();
 
+        if self.restart_hint.is_some() && self.restart_hint == self.current_game().map(|g| g.app_id)
+        {
+            let mut restart = false;
+            let mut close = false;
+            widgets::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(icon::ARROWS_CLOCKWISE)
+                            .color(p.primary)
+                            .size(font::ICON_MD),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = widgets::icon_button_small(ui, icon::X, s.dismiss).clicked();
+                        restart = ui
+                            .button(icon_text(icon::ARROWS_CLOCKWISE, s.restart_steam))
+                            .clicked();
+                        ui.with_layout(
+                            Layout::left_to_right(Align::Center).with_main_wrap(true),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(widgets::muted(ui, s.restart_banner)).wrap(),
+                                );
+                            },
+                        );
+                    });
+                });
+            });
+            if restart {
+                // Always confirm: a restart closes games, and Steam may already be in debug mode.
+                self.restart_hint = None;
+                self.dialog = Some(Dialog::Restart);
+            }
+            if close {
+                self.restart_hint = None;
+            }
+            ui.add_space(space::SM);
+        }
+
         if self.steam_state() != SteamState::DebugReady && has_files {
             let mut start = false;
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon::WARNING).color(p.warning).size(18.0));
+                    ui.label(
+                        RichText::new(icon::WARNING)
+                            .color(p.warning)
+                            .size(font::ICON_MD),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.steam.state() != SteamState::Restarting {
                             start = ui
@@ -120,9 +161,14 @@ impl HangarApp {
 
         // Toolbar: one row when wide, actions and filters on two rows when narrow.
         let mut action: Option<&'static str> = None;
-        let wide = ui.available_width() >= TOOLBAR_ONE_ROW_W;
+        // One row only if last frame's action buttons plus the filters fit.
+        let filters_min = self.file_filters_fixed_w + widgets::search_field_min_w() + space::SM;
+        let wide = ui.available_width() >= self.file_actions_w + filters_min;
+        let before = (self.file_actions_w, self.file_filters_fixed_w);
         ui.horizontal(|ui| {
+            let start = ui.cursor().left();
             self.file_actions(ui, selected_n, has_files, &mut action);
+            self.file_actions_w = ui.cursor().left() - start;
             if wide {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.file_filters(ui, &mut action);
@@ -135,6 +181,10 @@ impl HangarApp {
                     self.file_filters(ui, &mut action);
                 });
             });
+        }
+        if before != (self.file_actions_w, self.file_filters_fixed_w) {
+            // Widths changed (language, selection): lay out again with the new sizes.
+            ui.ctx().request_repaint();
         }
         if let Some(a) = action {
             self.demo_toast(a);
@@ -421,6 +471,7 @@ impl HangarApp {
     /// Refresh, view switch and filter, laid out right to left.
     fn file_filters(&mut self, ui: &mut Ui, action: &mut Option<&'static str>) {
         let s = self.s();
+        let start = ui.cursor().right();
         if widgets::icon_button(ui, icon::ARROWS_CLOCKWISE, s.refresh).clicked() {
             *action = Some(s.refresh);
         }
@@ -432,7 +483,8 @@ impl HangarApp {
                 (FileView::Tree, icon_text(icon::TREE_STRUCTURE, s.view_tree)),
             ],
         );
-        let w = (ui.available_width() - 40.0).clamp(120.0, 260.0);
+        self.file_filters_fixed_w = start - ui.cursor().right();
+        let w = ui.available_width().min(size::SEARCH_MAX_W);
         widgets::search_field(
             ui,
             &mut self.file_search,
@@ -443,8 +495,8 @@ impl HangarApp {
         );
     }
 
-    /// Demo: applies delete or forget to the mock data.
-    pub(crate) fn apply_file_action(&mut self, delete: bool) {
+    /// Demo: applies delete or forget to the mock data and returns the toast text.
+    pub(crate) fn apply_file_action(&mut self, delete: bool) -> String {
         let selection = std::mem::take(&mut self.file_selection);
         let n = selection.len();
         if let Some(game) = self.current_game_mut() {
@@ -462,8 +514,7 @@ impl HangarApp {
         }
         let s = self.s();
         let label = if delete { s.delete } else { s.forget };
-        let text = i18n::fmt(s.demo_action, &[("action", &format!("{label} ({n})"))]);
-        self.toast(ToastKind::Info, text);
+        i18n::fmt(s.demo_action, &[("action", &format!("{label} ({n})"))])
     }
 }
 

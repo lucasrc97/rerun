@@ -7,7 +7,7 @@ use super::chrome::preview_label;
 use super::widgets::{self, icon_text, pal, small_muted};
 use crate::app::{self, Dialog, HangarApp, Preview, ThemeChoice, ToastKind};
 use crate::i18n::Lang;
-use crate::theme::{radius, space};
+use crate::theme::{font, radius, space};
 
 const DIALOG_W: f32 = 440.0;
 
@@ -29,17 +29,23 @@ fn confirm_body(
     danger: bool,
     cancel: &str,
     just_opened: bool,
+    option: Option<(&str, &str, &mut bool)>,
 ) -> Choice {
     let p = pal(ui);
     let mut choice = Choice::None;
     ui.set_width(DIALOG_W);
     ui.horizontal(|ui| {
         let color = if danger { p.error } else { p.primary };
-        ui.label(RichText::new(glyph).size(22.0).color(color));
+        ui.label(RichText::new(glyph).size(font::ICON_LG_UI).color(color));
         ui.label(widgets::headline_md(title));
     });
     ui.add_space(space::XS);
     ui.add(egui::Label::new(widgets::muted(ui, body)).wrap());
+    if let Some((label, hint, value)) = option {
+        ui.add_space(space::SM);
+        ui.checkbox(value, label).on_hover_text(hint);
+        ui.label(widgets::small_muted(ui, hint));
+    }
     ui.add_space(space::MD);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let confirm = if danger {
@@ -86,6 +92,9 @@ impl HangarApp {
             }
         };
         let just_opened = frame_nr == opened_at;
+        if just_opened {
+            self.dialog_restart = self.settings.restart_after_file_changes;
+        }
         let s = self.s();
         let p = crate::theme::palette(ctx);
         let n_files = self.file_selection.len();
@@ -109,6 +118,11 @@ impl HangarApp {
                     true,
                     s.cancel,
                     just_opened,
+                    Some((
+                        s.restart_after_changes,
+                        s.restart_after_changes_hint,
+                        &mut self.dialog_restart,
+                    )),
                 ),
                 Dialog::Forget => confirm_body(
                     ui,
@@ -119,6 +133,11 @@ impl HangarApp {
                     true,
                     s.cancel,
                     just_opened,
+                    Some((
+                        s.restart_after_changes,
+                        s.restart_after_changes_hint,
+                        &mut self.dialog_restart,
+                    )),
                 ),
                 Dialog::LockAll => confirm_body(
                     ui,
@@ -129,6 +148,7 @@ impl HangarApp {
                     true,
                     s.cancel,
                     just_opened,
+                    None,
                 ),
                 Dialog::ResetStats => confirm_body(
                     ui,
@@ -139,6 +159,7 @@ impl HangarApp {
                     true,
                     s.cancel,
                     just_opened,
+                    None,
                 ),
                 Dialog::Apply => confirm_body(
                     ui,
@@ -149,6 +170,7 @@ impl HangarApp {
                     false,
                     s.cancel,
                     just_opened,
+                    None,
                 ),
                 Dialog::Restart => confirm_body(
                     ui,
@@ -159,6 +181,7 @@ impl HangarApp {
                     false,
                     s.cancel,
                     just_opened,
+                    None,
                 ),
                 Dialog::Settings => {
                     if self.settings_body(ui) {
@@ -180,8 +203,8 @@ impl HangarApp {
             Choice::Confirm => {
                 self.dialog = None;
                 match dialog {
-                    Dialog::Delete => self.apply_file_action(true),
-                    Dialog::Forget => self.apply_file_action(false),
+                    Dialog::Delete => self.finish_file_action(true),
+                    Dialog::Forget => self.finish_file_action(false),
                     Dialog::LockAll => self.stage_all_achievements(false),
                     Dialog::ResetStats => self.stage_reset_stats(),
                     Dialog::Apply => self.apply_pending(),
@@ -192,13 +215,26 @@ impl HangarApp {
         }
     }
 
+    /// Runs delete or forget, saves the restart choice, and shows one toast.
+    fn finish_file_action(&mut self, delete: bool) {
+        self.settings.restart_after_file_changes = self.dialog_restart;
+        let mut text = self.apply_file_action(delete);
+        // Phase 1 works on mock data, so a demo delete never closes the real Steam;
+        // the banner stays as the reminder either way.
+        if self.dialog_restart {
+            text = format!("{text} {}", self.s().restart_skipped_demo);
+        }
+        self.restart_hint = self.current_game().map(|g| g.app_id);
+        self.toast(ToastKind::Info, text);
+    }
+
     /// Returns true when the user closes the dialog.
     fn settings_body(&mut self, ui: &mut Ui) -> bool {
         let s = self.s();
         let mut close = false;
         ui.set_width(DIALOG_W + 40.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(icon::GEAR).size(22.0));
+            ui.label(RichText::new(icon::GEAR).size(font::ICON_LG_UI));
             ui.label(widgets::headline_md(s.settings));
         });
         ui.add_space(space::SM);
@@ -267,6 +303,11 @@ impl HangarApp {
             &mut self.settings.auto_debug_on_start,
             s.debug_auto_on_start,
         );
+        ui.checkbox(
+            &mut self.settings.restart_after_file_changes,
+            s.restart_after_changes,
+        )
+        .on_hover_text(s.restart_after_changes_hint);
 
         ui.add_space(space::MD);
         ui.label(RichText::new(s.settings_preview).strong());

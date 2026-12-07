@@ -190,7 +190,7 @@ impl HangarApp {
         {
             self.stage_all_achievements(true);
         }
-        let w = (ui.available_width() - 16.0).clamp(120.0, 260.0);
+        let w = ui.available_width().min(size::SEARCH_MAX_W);
         widgets::search_field(
             ui,
             &mut self.ach_search,

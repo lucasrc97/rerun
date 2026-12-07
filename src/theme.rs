@@ -31,6 +31,13 @@ pub mod size {
     pub const PROGRESS_H: f32 = 6.0;
     pub const PILL_H: f32 = 28.0;
     pub const TAB_H: f32 = 32.0;
+    pub const FIELD_H: f32 = 28.0;
+    /// Room for the search icon and the clear button around a search field's text.
+    /// Search icon + gap + clear button + gap + frame stroke, always reserved so the
+    /// field never changes width when the clear button appears.
+    pub const FIELD_ICONS_W: f32 = 68.0;
+    pub const FIELD_TEXT_MIN_W: f32 = 60.0;
+    pub const SEARCH_MAX_W: f32 = 320.0;
     pub const TOGGLE: [f32; 2] = [40.0, 22.0];
     pub const EMPTY_TEXT_W: f32 = 420.0;
     pub const TOAST_W: f32 = 380.0;
@@ -46,6 +53,9 @@ pub mod font {
     pub const BODY_SM: f32 = 12.5;
     pub const LABEL_MD: f32 = 13.0;
     pub const ICON_LG: f32 = 40.0;
+    pub const ICON_MD: f32 = 18.0;
+    pub const ICON_LG_UI: f32 = 22.0;
+    pub const ICON_BRAND: f32 = 20.0;
 }
 
 /// Semantic colors for one theme.
