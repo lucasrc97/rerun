@@ -252,6 +252,11 @@ pub fn download(url: &str) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err("refused a non-HTTPS link".into());
     }
+    // TLS uses rustls with ring, installed once per process. ring lacks
+    // post-quantum key exchange (hence the deprecation), which is acceptable
+    // for fetching Steam Cloud files; aws-lc would embed build paths.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // Redirects must stay on HTTPS too.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)

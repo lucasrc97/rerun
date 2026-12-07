@@ -15,7 +15,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
-ureq = "3.6.0"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 rfd = "0.18.0"
 
 [features]
