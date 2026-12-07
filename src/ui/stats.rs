@@ -5,7 +5,7 @@ use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
 
 use super::widgets::{self, pal, small_muted};
-use crate::app::{Dialog, HangarApp};
+use crate::app::{Dialog, RerunApp};
 use crate::i18n;
 use crate::model::{Stat, StatValue};
 use crate::theme::{size, space};
@@ -24,7 +24,7 @@ pub(crate) fn constrain(stat: &Stat, edited: StatValue) -> StatValue {
     }
 }
 
-impl HangarApp {
+impl RerunApp {
     pub(crate) fn stats_tab(&mut self, ui: &mut Ui) {
         let s = self.s();
         let p = pal(ui);
@@ -104,11 +104,16 @@ impl HangarApp {
                         let mut value = staged.unwrap_or(st.value);
                         row.set_selected(staged.is_some());
                         row.col(|ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
+                            // Steam often has no display name; then show the id once.
+                            if st.name == st.id {
                                 ui.add(widgets::label_widget(&st.name));
-                                ui.label(small_muted(ui, &st.id));
-                            });
+                            } else {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add(widgets::label_widget(&st.name));
+                                    ui.label(small_muted(ui, &st.id));
+                                });
+                            }
                         });
                         row.col(|ui| {
                             let changed = match &mut value {

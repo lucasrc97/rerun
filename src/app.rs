@@ -1,12 +1,16 @@
 //! Application state and the top-level layout.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, CentralPanel, Frame, Margin, Panel, Stroke, ThemePreference};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{Lang, Strings};
+use crate::library::{self, Library};
+use crate::live::{self, LiveError, WorkerOutput};
 use crate::mock;
 use crate::model::{Game, StatValue};
 use crate::steam::{SteamMonitor, SteamState};
@@ -40,6 +44,9 @@ pub struct Settings {
     pub auto_debug_on_start: bool,
     /// Offer (checked by default) to restart Steam after deleting or forgetting files.
     pub restart_after_file_changes: bool,
+    /// Read a game's progress through the Steam client when it is selected. Steam shows
+    /// the user as playing that game for a few seconds while it reads.
+    pub live_reads: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +56,7 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             auto_debug_on_start: false,
             restart_after_file_changes: true,
+            live_reads: true,
         }
     }
 }
@@ -114,16 +122,58 @@ pub enum ToastKind {
     Error,
 }
 
+/// Where the library comes from.
+pub enum Source {
+    /// Fictional games, for design screenshots.
+    #[cfg_attr(not(feature = "devshot"), allow(dead_code))]
+    Demo,
+    /// The real library has not been read (yet).
+    Pending,
+    /// The signed-in Steam account, read from the Steam folder.
+    Steam { dir: PathBuf, account_id: u32 },
+}
+
+/// Why the library could not be read; turned into text when drawn, in the current language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryError {
+    SteamNotFound,
+    NoAccount,
+}
+
+/// Progress of reading the library from the Steam folder.
+pub enum LibraryLoad {
+    Done,
+    Loading(Receiver<Result<(PathBuf, Library), String>>),
+    Failed(LibraryError),
+}
+
+/// Progress of reading one game's achievements and stats through the Steam client.
+pub enum Live {
+    Loading(Receiver<Result<WorkerOutput, LiveError>>),
+    Done,
+    /// Steam was not running, so only the local cache is shown.
+    CacheOnly,
+    /// Automatic reads are off in the settings; the user starts one.
+    Manual,
+    Failed(LiveError),
+}
+
 pub struct Toast {
     pub text: String,
     pub kind: ToastKind,
     pub created: Instant,
 }
 
-pub struct HangarApp {
+pub struct RerunApp {
     pub settings: Settings,
     pub steam: SteamMonitor,
     pub games: Vec<Game>,
+    pub source: Source,
+    pub library_load: LibraryLoad,
+    /// Live reads per App ID; a game is read at most once per library load.
+    pub live: BTreeMap<u32, Live>,
+    /// An "Open by App ID" lookup running in the background.
+    pub app_id_load: Option<(u32, Receiver<Option<Game>>)>,
     pub empty_game: Game,
     pub selected: Option<usize>,
     pub tab: Tab,
@@ -164,7 +214,7 @@ pub struct HangarApp {
     devshot: Option<crate::devshot::DevShot>,
 }
 
-impl HangarApp {
+impl RerunApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
@@ -184,9 +234,13 @@ impl HangarApp {
         let mut app = Self {
             settings,
             steam,
-            games: mock::games(),
+            games: Vec::new(),
+            source: Source::Pending,
+            app_id_load: None,
+            library_load: LibraryLoad::Done,
+            live: BTreeMap::new(),
             empty_game: mock::empty_game(),
-            selected: Some(0),
+            selected: None,
             tab: Tab::Files,
             preview: Preview::Normal,
             game_search: String::new(),
@@ -214,12 +268,29 @@ impl HangarApp {
         };
         #[cfg(feature = "devshot")]
         {
+            // Design screenshots use the fictional games unless RERUN_REAL asks otherwise.
+            app.games = mock::games();
+            app.selected = Some(0);
             app.devshot = crate::devshot::DevShot::from_env(&mut app, &cc.egui_ctx);
-            if app.devshot.is_some() {
+            match &app.devshot {
                 // Screenshots must not restart the real Steam client.
-                app.auto_debug_checked = true;
+                Some(shot) if shot.real_app.is_none() => {
+                    app.auto_debug_checked = true;
+                    app.source = Source::Demo;
+                    return app;
+                }
+                Some(_) => {
+                    app.auto_debug_checked = true;
+                    app.games.clear();
+                    app.selected = None;
+                }
+                None => {
+                    app.games.clear();
+                    app.selected = None;
+                }
             }
         }
+        app.reload_library(&cc.egui_ctx);
         app
     }
 
@@ -258,6 +329,223 @@ impl HangarApp {
         self.pending_ach.len() + self.pending_stats.len()
     }
 
+    pub fn is_demo(&self) -> bool {
+        matches!(self.source, Source::Demo)
+    }
+
+    /// Reads the library from the Steam folder on a background thread.
+    pub fn reload_library(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.steam.dir().map(PathBuf::from) else {
+            self.library_load = LibraryLoad::Failed(LibraryError::SteamNotFound);
+            return;
+        };
+        let lang = self.lang();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(library::load(&dir, lang).map(|lib| (dir, lib)));
+            repaint.request_repaint();
+        });
+        self.library_load = LibraryLoad::Loading(rx);
+    }
+
+    fn poll_library(&mut self) {
+        let LibraryLoad::Loading(rx) = &self.library_load else {
+            return;
+        };
+        let Ok(result) = rx.try_recv() else {
+            return;
+        };
+        match result {
+            Ok((dir, lib)) => {
+                let keep = self.current_game().map(|g| g.app_id);
+                self.source = Source::Steam {
+                    dir,
+                    account_id: lib.account_id,
+                };
+                self.games = lib.games;
+                self.live.clear();
+                self.selected = keep.and_then(|id| self.games.iter().position(|g| g.app_id == id));
+                self.library_load = LibraryLoad::Done;
+                #[cfg(feature = "devshot")]
+                if let Some(id) = self.devshot.as_ref().and_then(|d| d.real_app)
+                    && let Some(i) = self.games.iter().position(|g| g.app_id == id)
+                {
+                    self.select_game(i);
+                }
+            }
+            // The loader's only failure is a Steam folder with no signed-in account.
+            Err(_) => self.library_load = LibraryLoad::Failed(LibraryError::NoAccount),
+        }
+    }
+
+    /// Reads the selected game through the Steam client. Runs every frame: it starts a
+    /// read once per game and library load, after Steam's state has settled, and only
+    /// when the setting allows it. `force` reads again (the retry button).
+    pub fn start_live(&mut self, ctx: &egui::Context, force: bool) {
+        if self.is_demo() || self.preview != Preview::Normal {
+            return;
+        }
+        let Some(game) = self.selected.and_then(|i| self.games.get(i)) else {
+            return;
+        };
+        let steam = self.steam.state();
+        let steam_up = matches!(steam, SteamState::RunningNoDebug | SteamState::DebugReady);
+        match self.live.get(&game.app_id) {
+            // A cache-only view is stale once Steam is running: read again.
+            Some(Live::CacheOnly) if steam_up => {}
+            Some(_) if !force => return,
+            _ => {}
+        }
+        let state = match steam {
+            // Wait: a worker started now would fail and leave a stale error behind.
+            SteamState::Checking | SteamState::Restarting => return,
+            SteamState::NotRunning | SteamState::NotFound => Live::CacheOnly,
+            SteamState::RunningNoDebug | SteamState::DebugReady => {
+                if !force && !self.settings.live_reads {
+                    Live::Manual
+                } else {
+                    let repaint = ctx.clone();
+                    Live::Loading(live::spawn(game, move || repaint.request_repaint()))
+                }
+            }
+        };
+        self.live.insert(game.app_id, state);
+    }
+
+    fn poll_live(&mut self) {
+        let mut finished = Vec::new();
+        for (id, state) in &self.live {
+            if let Live::Loading(rx) = state
+                && let Ok(result) = rx.try_recv()
+            {
+                finished.push((*id, result));
+            }
+        }
+        for (id, result) in finished {
+            let state = match result {
+                Ok(out) => {
+                    if let Some(game) = self.games.iter_mut().find(|g| g.app_id == id) {
+                        live::merge(game, out);
+                    }
+                    if self.current_game().is_some_and(|g| g.app_id == id) {
+                        self.prune_pending();
+                    }
+                    Live::Done
+                }
+                Err(err) => Live::Failed(err),
+            };
+            self.live.insert(id, state);
+        }
+    }
+
+    /// Drops staged changes that no longer change anything after fresh values arrived.
+    fn prune_pending(&mut self) {
+        let Some(game) = self.current_game() else {
+            return;
+        };
+        let ach: BTreeMap<String, bool> = self
+            .pending_ach
+            .clone()
+            .into_iter()
+            .filter(|(id, want)| {
+                game.achievements
+                    .iter()
+                    .any(|a| &a.id == id && a.unlocked != *want)
+            })
+            .collect();
+        let stats: BTreeMap<String, StatValue> = self
+            .pending_stats
+            .clone()
+            .into_iter()
+            .filter(|(id, want)| game.stats.iter().any(|s| &s.id == id && s.value != *want))
+            .collect();
+        self.pending_ach = ach;
+        self.pending_stats = stats;
+    }
+
+    pub fn library_error_text(&self, err: LibraryError) -> &'static str {
+        match err {
+            LibraryError::SteamNotFound => self.s().steam_not_found_body,
+            LibraryError::NoAccount => self.s().library_no_account,
+        }
+    }
+
+    pub fn live_error_text(&self, err: &LiveError) -> String {
+        match err {
+            LiveError::Missing => self.s().live_worker_missing.to_owned(),
+            LiveError::Timeout => self.s().live_timeout.to_owned(),
+            LiveError::Failed(detail) => detail.clone(),
+        }
+    }
+
+    /// The live-read state of the game the workspace shows.
+    pub fn current_live(&self) -> Option<&Live> {
+        if self.is_demo() || self.preview != Preview::Normal {
+            return None;
+        }
+        self.live.get(&self.current_game()?.app_id)
+    }
+
+    /// Adds a game by App ID from the Steam folder (on a background thread, since it may
+    /// read appinfo.vdf), or selects it when already listed.
+    pub fn open_app_id(&mut self, ctx: &egui::Context, app_id: u32) {
+        if let Some(i) = self.games.iter().position(|g| g.app_id == app_id) {
+            self.select_game(i);
+            return;
+        }
+        let s = self.s();
+        match &self.source {
+            Source::Demo => {
+                let action = format!("{} {app_id}", s.add_app_id);
+                self.demo_toast(&action);
+            }
+            Source::Pending => {
+                let text = match self.library_load {
+                    LibraryLoad::Failed(_) => s.library_failed_title,
+                    _ => s.loading_library,
+                };
+                self.toast(ToastKind::Info, text);
+            }
+            Source::Steam { .. } if self.app_id_load.is_some() => {}
+            Source::Steam { dir, account_id } => {
+                let (dir, account_id, lang) = (dir.clone(), *account_id, self.lang());
+                let (tx, rx) = std::sync::mpsc::channel();
+                let repaint = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(library::load_one(&dir, account_id, app_id, lang));
+                    repaint.request_repaint();
+                });
+                self.app_id_load = Some((app_id, rx));
+            }
+        }
+    }
+
+    fn poll_app_id(&mut self) {
+        let Some((app_id, rx)) = &self.app_id_load else {
+            return;
+        };
+        let app_id = *app_id;
+        let Ok(result) = rx.try_recv() else {
+            return;
+        };
+        self.app_id_load = None;
+        let s = self.s();
+        match result {
+            Some(game) => {
+                let text = crate::i18n::fmt(s.app_id_added, &[("name", &game.name)]);
+                self.games.push(game);
+                let index = self.games.len() - 1;
+                self.select_game(index);
+                self.toast(ToastKind::Success, text);
+            }
+            None => {
+                let text = crate::i18n::fmt(s.app_id_not_found, &[("id", &app_id.to_string())]);
+                self.toast(ToastKind::Info, text);
+            }
+        }
+    }
+
     pub fn select_game(&mut self, index: usize) {
         if self.selected != Some(index) {
             self.selected = Some(index);
@@ -277,8 +565,15 @@ impl HangarApp {
         });
     }
 
+    /// Reports an action that changes Steam data as not performed: a demo in the design
+    /// screenshots, and not yet supported with real data.
     pub fn demo_toast(&mut self, action: &str) {
-        let text = crate::i18n::fmt(self.s().demo_action, &[("action", action)]);
+        let template = if self.is_demo() {
+            self.s().demo_action
+        } else {
+            self.s().read_only_action
+        };
+        let text = crate::i18n::fmt(template, &[("action", action)]);
         self.toast(ToastKind::Info, text);
     }
 
@@ -374,9 +669,13 @@ fn windows_lang() -> Option<Lang> {
     None
 }
 
-impl eframe::App for HangarApp {
+impl eframe::App for RerunApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_library();
+        self.poll_live();
+        self.poll_app_id();
+        self.start_live(&ctx, false);
         self.handle_steam_errors();
         self.auto_debug();
         self.shortcuts(&ctx);
@@ -426,8 +725,12 @@ impl eframe::App for HangarApp {
         self.toasts_ui(&ctx);
         self.focus_search = false;
         #[cfg(feature = "devshot")]
-        if let Some(shot) = self.devshot.as_mut() {
-            shot.tick(&ctx);
+        {
+            let ready = !matches!(self.library_load, LibraryLoad::Loading(_))
+                && !self.live.values().any(|l| matches!(l, Live::Loading(_)));
+            if let Some(shot) = self.devshot.as_mut() {
+                shot.tick(&ctx, ready);
+            }
         }
     }
 

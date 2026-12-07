@@ -7,7 +7,7 @@ use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
 
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{Dialog, FileView, HangarApp};
+use crate::app::{Dialog, FileView, RerunApp};
 use crate::i18n::{self, Strings};
 use crate::model::{CloudFile, SyncState};
 use crate::steam::SteamState;
@@ -26,6 +26,7 @@ pub(crate) fn sync_badge(
         SyncState::LocalOnly => (icon::HARD_DRIVE, s.sync_local_only, p.on_surface_muted),
         SyncState::CloudOnly => (icon::CLOUD_ARROW_DOWN, s.sync_cloud_only, p.primary),
         SyncState::Conflict => (icon::CLOUD_WARNING, s.sync_conflict, p.warning),
+        SyncState::Pending => (icon::ARROWS_CLOCKWISE, s.sync_pending, p.warning),
     }
 }
 
@@ -71,7 +72,7 @@ impl FileFilter {
     }
 }
 
-impl HangarApp {
+impl RerunApp {
     pub(crate) fn files_tab(&mut self, ui: &mut Ui) {
         let s = self.s();
         let lang = self.lang();
@@ -187,7 +188,12 @@ impl HangarApp {
             ui.ctx().request_repaint();
         }
         if let Some(a) = action {
-            self.demo_toast(a);
+            if a == self.s().refresh && !self.is_demo() {
+                let ctx = ui.ctx().clone();
+                self.reload_library(&ctx);
+            } else {
+                self.demo_toast(a);
+            }
         }
         ui.add_space(space::XS);
 
@@ -321,7 +327,7 @@ impl HangarApp {
                     });
                     if show_root {
                         row.col(|ui| {
-                            ui.label(small_muted(ui, f.root));
+                            ui.label(small_muted(ui, f.root.as_str()));
                         });
                     }
                     row.col(|ui| {

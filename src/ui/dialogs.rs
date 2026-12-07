@@ -5,7 +5,7 @@ use egui_phosphor::regular as icon;
 
 use super::chrome::preview_label;
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{self, Dialog, HangarApp, Preview, ThemeChoice, ToastKind};
+use crate::app::{self, Dialog, Preview, RerunApp, ThemeChoice, ToastKind};
 use crate::i18n::Lang;
 use crate::theme::{font, radius, space};
 
@@ -77,7 +77,7 @@ fn confirm_body(
     choice
 }
 
-impl HangarApp {
+impl RerunApp {
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.dialog else {
             self.dialog_opened = None;
@@ -218,6 +218,11 @@ impl HangarApp {
     /// Runs delete or forget, saves the restart choice, and shows one toast.
     fn finish_file_action(&mut self, delete: bool) {
         self.settings.restart_after_file_changes = self.dialog_restart;
+        if !self.is_demo() {
+            let s = self.s();
+            self.demo_toast(if delete { s.delete } else { s.forget });
+            return;
+        }
         let mut text = self.apply_file_action(delete);
         // Phase 1 works on mock data, so a demo delete never closes the real Steam;
         // the banner stays as the reminder either way.
@@ -308,6 +313,13 @@ impl HangarApp {
             s.restart_after_changes,
         )
         .on_hover_text(s.restart_after_changes_hint);
+        ui.checkbox(&mut self.settings.live_reads, s.live_reads)
+            .on_hover_text(s.live_reads_hint);
+        ui.horizontal(|ui| {
+            // Line the explanation up with the checkbox text it belongs to.
+            ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+            ui.add(egui::Label::new(small_muted(ui, s.live_reads_hint)).wrap());
+        });
 
         ui.add_space(space::MD);
         ui.label(RichText::new(s.settings_preview).strong());

@@ -1,6 +1,6 @@
 ---
 version: alpha
-name: Hangar
+name: rerun
 description: A calm, dense desktop tool for Steam cloud saves and achievements; reads like a file manager, never like a game launcher.
 colors:
   primary: "#2A63D4"

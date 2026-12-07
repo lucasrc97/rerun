@@ -4,7 +4,7 @@ use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, Stroke, Ui};
 use egui_phosphor::regular as icon;
 
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{AchFilter, AchSort, Dialog, HangarApp, ToastKind};
+use crate::app::{AchFilter, AchSort, Dialog, RerunApp, ToastKind};
 use crate::i18n;
 use crate::model::{Achievement, Date, StatValue};
 use crate::theme::{radius, size, space};
@@ -12,7 +12,7 @@ use crate::theme::{radius, size, space};
 const RARITY_W: f32 = 170.0;
 const TOOLBAR_ONE_ROW_W: f32 = 900.0;
 
-impl HangarApp {
+impl RerunApp {
     fn effective_unlocked(&self, a: &Achievement) -> bool {
         self.pending_ach.get(&a.id).copied().unwrap_or(a.unlocked)
     }
@@ -104,7 +104,12 @@ impl HangarApp {
             .collect();
         match self.ach_sort {
             AchSort::Name => list.sort_by_key(|a| a.name.to_lowercase()),
-            AchSort::Rarity => list.sort_by(|a, b| a.global_percent.total_cmp(&b.global_percent)),
+            AchSort::Rarity => list.sort_by(|a, b| {
+                // Rarest first; unknown rarity last.
+                let ka = a.global_percent.unwrap_or(f32::INFINITY);
+                let kb = b.global_percent.unwrap_or(f32::INFINITY);
+                ka.total_cmp(&kb)
+            }),
             AchSort::State => {
                 list.sort_by_key(|a| (!self.effective_unlocked(a), a.name.to_lowercase()))
             }
@@ -241,7 +246,11 @@ impl HangarApp {
                         color,
                     );
 
+                    // Leave room for the rarity block and the switch so long text truncates.
+                    let side_w = size::TOGGLE[0] + RARITY_W + space::SM * 3.0;
+                    let text_w = (ui.available_width() - side_w).max(size::FIELD_TEXT_MIN_W);
                     ui.vertical(|ui| {
+                        ui.set_max_width(text_w);
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
                             ui.add(widgets::label_widget(RichText::new(&a.name).strong()));
@@ -257,7 +266,8 @@ impl HangarApp {
                                 widgets::badge(ui, g, t, p.primary);
                             }
                         });
-                        ui.add(widgets::label_widget(widgets::muted(ui, &a.description)));
+                        ui.add(widgets::label_widget(widgets::muted(ui, &a.description)))
+                            .on_hover_text(&a.description);
                         ui.label(small_muted(ui, &a.id));
                     });
 
@@ -272,12 +282,12 @@ impl HangarApp {
                         let block = egui::vec2(RARITY_W, size::ICON_ROW);
                         ui.allocate_ui_with_layout(block, Layout::top_down(Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.y = space::XS;
-                            let rarity = i18n::fmt(
-                                s.rarity,
-                                &[("p", &i18n::format_percent(a.global_percent, lang))],
-                            );
-                            ui.label(small_muted(ui, rarity));
-                            widgets::progress(ui, a.global_percent / 100.0, p.primary, RARITY_W);
+                            if let Some(pct) = a.global_percent {
+                                let rarity =
+                                    i18n::fmt(s.rarity, &[("p", &i18n::format_percent(pct, lang))]);
+                                ui.label(small_muted(ui, rarity));
+                                widgets::progress(ui, pct / 100.0, p.primary, RARITY_W);
+                            }
                             if let (true, Some(date)) = (a.unlocked && !pending, a.unlocked_at) {
                                 ui.label(small_muted(
                                     ui,
@@ -313,14 +323,19 @@ impl HangarApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(icon::INFO).color(p.primary));
                     ui.label(RichText::new(s.pending_changes.fmt(n, &[])).strong());
+                    if !self.is_demo() {
+                        ui.label(widgets::small_muted(ui, s.read_only_short));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::primary_button(
+                        // With real data nothing can be sent yet: say so where the action is.
+                        let can_apply = self.is_demo();
+                        let apply = widgets::primary_button(
                             ui,
                             &icon_text(icon::CHECK, s.apply_changes),
-                            true,
+                            can_apply,
                         )
-                        .clicked()
-                        {
+                        .on_disabled_hover_text(s.read_only_hint);
+                        if apply.clicked() {
                             self.dialog = Some(Dialog::Apply);
                         }
                         if ui
@@ -337,8 +352,14 @@ impl HangarApp {
             });
     }
 
-    /// Demo: writes staged changes into the mock data.
+    /// Demo: writes staged changes into the mock data. With real data nothing is sent
+    /// yet, and the changes stay staged.
     pub(crate) fn apply_pending(&mut self) {
+        if !self.is_demo() {
+            let label = self.s().apply_changes;
+            self.demo_toast(label);
+            return;
+        }
         let ach = std::mem::take(&mut self.pending_ach);
         let stats = std::mem::take(&mut self.pending_stats);
         if let Some(game) = self.current_game_mut() {

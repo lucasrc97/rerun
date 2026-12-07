@@ -4,11 +4,11 @@ use eframe::egui::{self, Align, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
 
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{Dialog, HangarApp, Preview, ThemeChoice};
+use crate::app::{Dialog, Preview, RerunApp, ThemeChoice};
 use crate::i18n::{self, Lang};
 use crate::steam::SteamState;
 
-impl HangarApp {
+impl RerunApp {
     pub(crate) fn top_bar(&mut self, ui: &mut Ui) {
         let s = self.s();
         let p = pal(ui);
@@ -18,7 +18,7 @@ impl HangarApp {
                     .size(crate::theme::font::ICON_BRAND)
                     .color(p.primary),
             );
-            ui.label(widgets::headline_md("Hangar"));
+            ui.label(widgets::headline_md("rerun"));
             ui.add_space(crate::theme::space::MD);
 
             let state = self.steam_state();
@@ -139,18 +139,28 @@ impl HangarApp {
                 ));
                 ui.separator();
                 let used = i18n::format_bytes(game.cloud_used(), lang);
-                let quota = i18n::format_bytes(game.cloud_quota, lang);
-                ui.label(small_muted(
-                    ui,
-                    icon_text(icon::CLOUD, &format!("{used} / {quota}")),
-                ));
+                let text = match game.cloud_quota {
+                    Some(q) => format!("{used} / {}", i18n::format_bytes(q, lang)),
+                    None => used,
+                };
+                ui.label(small_muted(ui, icon_text(icon::CLOUD, &text)));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(icon_text(icon::INFO, s.demo_badge))
-                        .small()
-                        .color(p.warning),
-                );
+                let (badge, color) = if self.is_demo() {
+                    (s.demo_badge, p.warning)
+                } else {
+                    (s.read_only_badge, p.on_surface_muted)
+                };
+                let text = RichText::new(icon_text(icon::INFO, badge))
+                    .small()
+                    .color(color);
+                if self.is_demo() {
+                    ui.label(text);
+                } else {
+                    // A button so keyboard and screen-reader users reach the explanation too.
+                    ui.add(egui::Button::new(text).frame(false))
+                        .on_hover_text(s.read_only_hint);
+                }
                 if self.preview != Preview::Normal {
                     ui.separator();
                     ui.label(small_muted(

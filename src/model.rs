@@ -22,6 +22,19 @@ impl Date {
         }
     }
 
+    /// Converts a Unix timestamp (UTC) to local time.
+    pub fn from_unix(secs: i64) -> Option<Self> {
+        use chrono::{Datelike, Local, TimeZone, Timelike};
+        let t = Local.timestamp_opt(secs, 0).single()?;
+        Some(Self::new(
+            u16::try_from(t.year()).ok()?,
+            t.month() as u8,
+            t.day() as u8,
+            t.hour() as u8,
+            t.minute() as u8,
+        ))
+    }
+
     /// Date only, in the language's regional order.
     pub fn format_date(&self, lang: Lang) -> String {
         match lang {
@@ -46,14 +59,16 @@ pub enum SyncState {
     LocalOnly,
     CloudOnly,
     Conflict,
+    /// Steam has not finished syncing this file.
+    Pending,
 }
 
 #[derive(Clone, Debug)]
 pub struct CloudFile {
     /// Path relative to the root, with `/` separators.
     pub path: String,
-    /// Steam root name, such as `WinMyDocuments` or `GameInstall`.
-    pub root: &'static str,
+    /// Where the file lives on disk, such as "Documents" or "Game folder".
+    pub root: String,
     pub size: u64,
     pub modified: Date,
     pub sync: SyncState,
@@ -80,8 +95,8 @@ pub struct Achievement {
     pub unlocked: bool,
     pub unlocked_at: Option<Date>,
     pub hidden: bool,
-    /// Share of players who unlocked it, 0–100.
-    pub global_percent: f32,
+    /// Share of players who unlocked it, 0–100, when known.
+    pub global_percent: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,7 +118,8 @@ pub struct Game {
     pub app_id: u32,
     pub name: String,
     pub playtime_hours: u32,
-    pub cloud_quota: u64,
+    /// Cloud quota in bytes, when known (only the Steam API reports it).
+    pub cloud_quota: Option<u64>,
     pub files: Vec<CloudFile>,
     pub achievements: Vec<Achievement>,
     pub stats: Vec<Stat>,
@@ -149,7 +165,7 @@ mod tests {
     fn file(path: &str, size: u64, sync: SyncState) -> CloudFile {
         CloudFile {
             path: path.into(),
-            root: "GameInstall",
+            root: "GameInstall".into(),
             size,
             modified: Date::new(2026, 1, 2, 3, 4),
             sync,
@@ -172,7 +188,7 @@ mod tests {
             app_id: 1,
             name: "Test".into(),
             playtime_hours: 0,
-            cloud_quota: 100,
+            cloud_quota: Some(100),
             files: vec![
                 file("a", 10, SyncState::Synced),
                 file("b", 20, SyncState::LocalOnly),
@@ -198,7 +214,7 @@ mod tests {
             app_id: 1,
             name: "hollow star".into(),
             playtime_hours: 0,
-            cloud_quota: 0,
+            cloud_quota: None,
             files: vec![],
             achievements: vec![],
             stats: vec![],

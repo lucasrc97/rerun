@@ -1,4 +1,4 @@
-//! Views. Each file adds `impl HangarApp` methods that draw one region.
+//! Views. Each file adds `impl RerunApp` methods that draw one region.
 
 mod achievements;
 mod chrome;

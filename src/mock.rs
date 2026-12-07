@@ -2,10 +2,10 @@
 
 use crate::model::{Achievement, CloudFile, Date, Game, Stat, StatValue, SyncState};
 
-fn f(path: &str, root: &'static str, size: u64, modified: Date, sync: SyncState) -> CloudFile {
+fn f(path: &str, root: &str, size: u64, modified: Date, sync: SyncState) -> CloudFile {
     CloudFile {
         path: path.into(),
-        root,
+        root: root.into(),
         size,
         modified,
         sync,
@@ -27,7 +27,7 @@ fn a(
         unlocked: unlocked.is_some(),
         unlocked_at: unlocked,
         hidden,
-        global_percent: pct,
+        global_percent: Some(pct),
     }
 }
 
@@ -50,7 +50,7 @@ pub fn games() -> Vec<Game> {
             app_id: 1_204_330,
             name: "Hollow Lantern".into(),
             playtime_hours: 142,
-            cloud_quota: 200 * MB,
+            cloud_quota: Some(200 * MB),
             files: vec![
                 f(
                     "saves/slot1/world.sav",
@@ -197,7 +197,7 @@ pub fn games() -> Vec<Game> {
             app_id: 2_051_120,
             name: "Signal Drift".into(),
             playtime_hours: 38,
-            cloud_quota: 50 * MB,
+            cloud_quota: Some(50 * MB),
             files: vec![
                 f(
                     "profile.dat",
@@ -246,7 +246,7 @@ pub fn games() -> Vec<Game> {
             app_id: 990_080,
             name: "Copperline Rails".into(),
             playtime_hours: 260,
-            cloud_quota: 1024 * MB,
+            cloud_quota: Some(1024 * MB),
             files: (1..=14)
                 .map(|i| {
                     f(
@@ -265,7 +265,7 @@ pub fn games() -> Vec<Game> {
             app_id: 1_440_900,
             name: "Quiet Orchard".into(),
             playtime_hours: 12,
-            cloud_quota: 0,
+            cloud_quota: None,
             files: vec![],
             achievements: vec![
                 a(
@@ -294,7 +294,7 @@ pub fn games() -> Vec<Game> {
             app_id: 730_555,
             name: "Paper Kingdoms".into(),
             playtime_hours: 3,
-            cloud_quota: 10 * MB,
+            cloud_quota: Some(10 * MB),
             files: vec![f(
                 "save.json",
                 "WinMyDocuments",
@@ -314,7 +314,7 @@ pub fn empty_game() -> Game {
         app_id: 480_001,
         name: "Blank Canvas".into(),
         playtime_hours: 0,
-        cloud_quota: 0,
+        cloud_quota: None,
         files: vec![],
         achievements: vec![],
         stats: vec![],

@@ -4,10 +4,10 @@ use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Sense, 
 use egui_phosphor::regular as icon;
 
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{GameFilter, HangarApp};
+use crate::app::{GameFilter, LibraryLoad, RerunApp};
 use crate::theme::{radius, size, space};
 
-impl HangarApp {
+impl RerunApp {
     pub(crate) fn sidebar(&mut self, ui: &mut Ui) {
         let s = self.s();
         ui.label(widgets::headline_md(s.library));
@@ -65,27 +65,47 @@ impl HangarApp {
                         .char_limit(10);
                     let r = ui.add(edit);
                     self.app_id_input.retain(|c| c.is_ascii_digit());
-                    let valid = self.app_id_input.parse::<u32>().is_ok_and(|id| id > 0);
+                    // One lookup at a time, and only once the library is there to add to.
+                    let busy = self.app_id_load.is_some();
+                    let ready = matches!(self.library_load, LibraryLoad::Done);
+                    let valid =
+                        !busy && ready && self.app_id_input.parse::<u32>().is_ok_and(|id| id > 0);
                     let go = ui
                         .add_enabled(
                             valid,
                             egui::Button::new(icon_text(icon::PLUS, s.add_app_id)),
                         )
+                        .on_disabled_hover_text(if ready {
+                            s.app_id_hint
+                        } else {
+                            s.loading_library
+                        })
                         .clicked()
                         || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if go && valid {
-                        let action = format!("{} {}", s.add_app_id, self.app_id_input);
-                        self.demo_toast(&action);
+                        if let Ok(id) = self.app_id_input.parse::<u32>() {
+                            let ctx = ui.ctx().clone();
+                            self.open_app_id(&ctx, id);
+                        }
                         self.app_id_input.clear();
                     }
                 });
-                ui.label(small_muted(ui, s.games_count.fmt(self.games.len(), &[])));
+                if matches!(self.library_load, LibraryLoad::Loading(_))
+                    || self.app_id_load.is_some()
+                {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(small_muted(ui, s.loading));
+                    });
+                } else {
+                    ui.label(small_muted(ui, s.games_count.fmt(self.games.len(), &[])));
+                }
             });
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if visible.is_empty() {
+                if visible.is_empty() && matches!(self.library_load, LibraryLoad::Done) {
                     ui.add_space(space::MD);
                     ui.label(small_muted(ui, s.no_games_match));
                 }

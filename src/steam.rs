@@ -69,6 +69,8 @@ fn candidate_dirs() -> Vec<PathBuf> {
         home.join(".steam/steam"),
         home.join(".local/share/Steam"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        // Development under WSL: the Windows Steam client's folder.
+        PathBuf::from("/mnt/c/Program Files (x86)/Steam"),
     ]
 }
 
@@ -355,7 +357,7 @@ mod tests {
 
     #[test]
     fn marker_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("hangar-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rerun-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!marker_enabled(&dir));
         set_marker(&dir, true).unwrap();
