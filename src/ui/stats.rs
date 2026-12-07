@@ -12,9 +12,10 @@ use crate::theme::{size, space};
 
 const ROW_H: f32 = 34.0;
 
-/// Clamps an edit so increment-only stats never go below the stored value.
-pub(crate) fn constrain(stat: &Stat, edited: StatValue) -> StatValue {
-    if !stat.increment_only {
+/// Clamps an edit so increment-only stats never go below the stored value, unless
+/// `allow_decrease` (a testing setting) lifts the rule.
+pub(crate) fn constrain(stat: &Stat, edited: StatValue, allow_decrease: bool) -> StatValue {
+    if !stat.increment_only || allow_decrease {
         return edited;
     }
     match (stat.value, edited) {
@@ -47,7 +48,9 @@ impl RerunApp {
 
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_reset = stats.iter().any(|st| !st.increment_only && !st.protected);
+                let can_reset = stats.iter().any(|st| {
+                    (!st.increment_only || self.settings.allow_stat_decrease) && !st.protected
+                });
                 let hint = if can_reset {
                     s.confirm_reset_body
                 } else {
@@ -67,6 +70,7 @@ impl RerunApp {
             });
         });
 
+        let allow_decrease = self.settings.allow_stat_decrease;
         let bar_h = if self.pending_count() > 0 {
             size::PENDING_BAR_H
         } else {
@@ -142,7 +146,7 @@ impl RerunApp {
                                     .changed(),
                             };
                             if changed {
-                                edits.push((st.id.clone(), constrain(st, value)));
+                                edits.push((st.id.clone(), constrain(st, value, allow_decrease)));
                             }
                             if staged.is_some()
                                 && widgets::icon_button_small(
@@ -214,15 +218,30 @@ mod tests {
     #[test]
     fn increment_only_never_decreases() {
         let st = stat(StatValue::Int(10), true);
-        assert_eq!(constrain(&st, StatValue::Int(5)), StatValue::Int(10));
-        assert_eq!(constrain(&st, StatValue::Int(15)), StatValue::Int(15));
+        assert_eq!(constrain(&st, StatValue::Int(5), false), StatValue::Int(10));
+        assert_eq!(
+            constrain(&st, StatValue::Int(15), false),
+            StatValue::Int(15)
+        );
         let f = stat(StatValue::Float(2.5), true);
-        assert_eq!(constrain(&f, StatValue::Float(1.0)), StatValue::Float(2.5));
+        assert_eq!(
+            constrain(&f, StatValue::Float(1.0), false),
+            StatValue::Float(2.5)
+        );
+    }
+
+    #[test]
+    fn testing_setting_lets_increment_only_decrease() {
+        let st = stat(StatValue::Int(10), true);
+        assert_eq!(constrain(&st, StatValue::Int(5), true), StatValue::Int(5));
     }
 
     #[test]
     fn free_stats_accept_any_value() {
         let st = stat(StatValue::Int(10), false);
-        assert_eq!(constrain(&st, StatValue::Int(-3)), StatValue::Int(-3));
+        assert_eq!(
+            constrain(&st, StatValue::Int(-3), false),
+            StatValue::Int(-3)
+        );
     }
 }

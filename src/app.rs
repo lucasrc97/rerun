@@ -49,6 +49,8 @@ pub struct Settings {
     /// Read a game's progress through the Steam client when it is selected. Steam shows
     /// the user as playing that game for a few seconds while it reads.
     pub live_reads: bool,
+    /// Testing: let increment-only stats go down. Steam's servers may still refuse it.
+    pub allow_stat_decrease: bool,
 }
 
 impl Default for Settings {
@@ -59,6 +61,7 @@ impl Default for Settings {
             auto_debug_on_start: false,
             restart_after_file_changes: true,
             live_reads: true,
+            allow_stat_decrease: false,
         }
     }
 }

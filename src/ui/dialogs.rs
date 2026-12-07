@@ -171,7 +171,11 @@ impl RerunApp {
                     ui,
                     icon::ARROW_COUNTER_CLOCKWISE,
                     s.confirm_reset_title,
-                    s.confirm_reset_body,
+                    if self.settings.allow_stat_decrease {
+                        s.confirm_reset_body_all
+                    } else {
+                        s.confirm_reset_body
+                    },
                     s.reset_stats,
                     true,
                     s.cancel,
@@ -360,6 +364,11 @@ impl RerunApp {
             s.restart_after_changes,
         )
         .on_hover_text(s.restart_after_changes_hint);
+        ui.checkbox(
+            &mut self.settings.allow_stat_decrease,
+            s.allow_stat_decrease,
+        )
+        .on_hover_text(s.allow_stat_decrease_hint);
         ui.checkbox(&mut self.settings.live_reads, s.live_reads)
             .on_hover_text(s.live_reads_hint);
         ui.horizontal(|ui| {

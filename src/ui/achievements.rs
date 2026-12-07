@@ -435,7 +435,9 @@ impl RerunApp {
             .map(|g| {
                 g.stats
                     .iter()
-                    .filter(|st| !st.increment_only && !st.protected)
+                    .filter(|st| {
+                        (!st.increment_only || self.settings.allow_stat_decrease) && !st.protected
+                    })
                     .map(|st| (st.id.clone(), st.value))
                     .collect()
             })
