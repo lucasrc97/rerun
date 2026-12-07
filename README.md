@@ -2,15 +2,16 @@
 
 A desktop app to manage a Steam game's cloud save files and its achievements and statistics in one place.
 
-> Status: read-only preview. rerun reads your real library, cloud files, achievements and statistics; changes (delete, upload, unlock, edit) are not sent to Steam yet.
+> Status: early version (0.1). Changes are written to your real Steam account; files are backed up before they are deleted or replaced.
 
 ## Features
 
 - Library read from the Steam folder: installed games and games with cloud saves or achievements, with search, filters and Open by App ID.
 - Exact achievement progress, unlock dates and global rarity, read through the Steam client when a game is selected (can be turned off in Settings).
-- Cloud files: table or folder view, regex filter, multi-select, upload, download, backup, delete and forget with confirmation.
-- Achievements: filter, sort, search, staged lock and unlock, rarity, unlock dates.
-- Statistics: inline editing, increment-only rules, reset.
+- Cloud files: table or folder view, regex filter, multi-select, upload, download, back up, delete and forget with confirmation. Every cloud file and its download link is listed when Steam runs in debug mode.
+- Automatic backups before a delete or an overwrite, in the per-user data folder (`%LOCALAPPDATA%\rerun\backups` on Windows, `~/.local/share/rerun/backups` on Linux).
+- Achievements: filter, sort, search, unlock and lock, rarity, unlock dates; protected (server-only) achievements are shown but locked.
+- Statistics: inline editing, increment-only and protected rules, reset.
 - Pending changes bar: nothing is written until "Apply changes".
 - Steam debug mode: detects the DevTools port, restarts Steam with `-cef-enable-debugging`, or enables it permanently.
 - Light and dark themes following the system; English and Brazilian Portuguese.
@@ -31,9 +32,12 @@ Listing cloud files needs Steam's built-in browser DevTools on `127.0.0.1:8080`,
 
 Without rerun, run `scripts\steam-debug.bat` (Windows) or `scripts/steam-debug.sh` (Linux). Add `--permanent` to create the marker file.
 
-## How achievements are read
+## How rerun talks to Steam
 
-Steam lets a process talk to it as one game at a time, so rerun starts `rerun-worker.exe <app id>` for the selected game. While it reads (a few seconds), Steam shows you as playing that game. When Steam is closed, rerun shows the progress Steam last saved on this computer, which can be incomplete.
+- Steam lets a process act as one game at a time, so rerun starts `rerun-worker.exe <app id>` to read or change a game. While it runs (a few seconds), Steam shows you as playing that game.
+- When Steam is closed, rerun shows the progress Steam last saved on this computer, which can be incomplete.
+- Steam Cloud files (root "Steam Cloud") are changed through the Steam API. Auto-Cloud files (Documents, AppData…) live in normal folders: deleting removes the local file, and Steam updates the cloud the next time the game is played and closed; they cannot be forgotten.
+- The full cloud list comes from Steam's cloud web page, read through the debug port. If it asks for a sign-in, use "Open in Steam" once.
 
 ## Build and run
 

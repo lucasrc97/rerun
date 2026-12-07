@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, CentralPanel, Frame, Margin, Panel, Stroke, ThemePreference};
 use serde::{Deserialize, Serialize};
 
+use crate::cdp::WebError;
 use crate::i18n::{Lang, Strings};
 use crate::library::{self, Library};
-use crate::live::{self, LiveError, WorkerOutput};
+use crate::live::{self, LiveError, ReadResult};
 use crate::mock;
 use crate::model::{Game, StatValue};
+use crate::ops::{Outcome, Target};
 use crate::steam::{SteamMonitor, SteamState};
 use crate::theme::{self, size, space};
 
@@ -111,6 +113,7 @@ pub enum Dialog {
     LockAll,
     ResetStats,
     Apply,
+    UploadReplace,
     Restart,
     Settings,
 }
@@ -149,13 +152,39 @@ pub enum LibraryLoad {
 
 /// Progress of reading one game's achievements and stats through the Steam client.
 pub enum Live {
-    Loading(Receiver<Result<WorkerOutput, LiveError>>),
+    Loading(Receiver<ReadResult>),
     Done,
     /// Steam was not running, so only the local cache is shown.
     CacheOnly,
     /// Automatic reads are off in the settings; the user starts one.
     Manual,
     Failed(LiveError),
+}
+
+/// What Steam's cloud web page gave for a game (it needs Steam in debug mode).
+pub enum WebState {
+    Loaded,
+    LoginRequired,
+    Failed(String),
+}
+
+/// A change to Steam data running in the background.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobKind {
+    Apply,
+    Upload,
+    Download,
+    Backup,
+    Delete,
+    Forget,
+}
+
+pub struct Job {
+    pub app_id: u32,
+    pub kind: JobKind,
+    /// Restart Steam when the job finishes (the Delete/Forget dialog option).
+    pub restart_after: bool,
+    rx: Receiver<Outcome>,
 }
 
 pub struct Toast {
@@ -172,6 +201,10 @@ pub struct RerunApp {
     pub library_load: LibraryLoad,
     /// Live reads per App ID; a game is read at most once per library load.
     pub live: BTreeMap<u32, Live>,
+    /// Web page results per App ID.
+    pub web: BTreeMap<u32, WebState>,
+    /// The change to Steam data that is running, if any; one at a time.
+    pub job: Option<Job>,
     /// An "Open by App ID" lookup running in the background.
     pub app_id_load: Option<(u32, Receiver<Option<Game>>)>,
     pub empty_game: Game,
@@ -201,6 +234,8 @@ pub struct RerunApp {
     pub pending_stats: BTreeMap<String, StatValue>,
 
     pub dialog: Option<Dialog>,
+    /// Files picked for an upload that waits for the "replace" confirmation.
+    pub pending_upload: Vec<PathBuf>,
     /// App ID whose files tab shows the "restart Steam to finish" banner.
     pub restart_hint: Option<u32>,
     /// The restart checkbox of the open Delete or Forget dialog; saved only on confirm.
@@ -237,6 +272,8 @@ impl RerunApp {
             games: Vec::new(),
             source: Source::Pending,
             app_id_load: None,
+            web: BTreeMap::new(),
+            job: None,
             library_load: LibraryLoad::Done,
             live: BTreeMap::new(),
             empty_game: mock::empty_game(),
@@ -257,6 +294,7 @@ impl RerunApp {
             pending_ach: BTreeMap::new(),
             pending_stats: BTreeMap::new(),
             dialog: None,
+            pending_upload: Vec::new(),
             restart_hint: None,
             dialog_restart: true,
             dialog_opened: None,
@@ -392,6 +430,8 @@ impl RerunApp {
         let steam = self.steam.state();
         let steam_up = matches!(steam, SteamState::RunningNoDebug | SteamState::DebugReady);
         match self.live.get(&game.app_id) {
+            // Never two reads of one game at a time, even on retry.
+            Some(Live::Loading(_)) => return,
             // A cache-only view is stale once Steam is running: read again.
             Some(Live::CacheOnly) if steam_up => {}
             Some(_) if !force => return,
@@ -406,7 +446,13 @@ impl RerunApp {
                     Live::Manual
                 } else {
                     let repaint = ctx.clone();
-                    Live::Loading(live::spawn(game, move || repaint.request_repaint()))
+                    let with_web = steam == SteamState::DebugReady;
+                    Live::Loading(live::spawn_read(
+                        game,
+                        self.account_id(),
+                        with_web,
+                        move || repaint.request_repaint(),
+                    ))
                 }
             }
         };
@@ -423,7 +469,8 @@ impl RerunApp {
             }
         }
         for (id, result) in finished {
-            let state = match result {
+            let ReadResult { worker, web } = result;
+            let state = match worker {
                 Ok(out) => {
                     if let Some(game) = self.games.iter_mut().find(|g| g.app_id == id) {
                         live::merge(game, out);
@@ -435,7 +482,127 @@ impl RerunApp {
                 }
                 Err(err) => Live::Failed(err),
             };
+            match web {
+                Some(Ok(files)) => {
+                    if let Some(game) = self.games.iter_mut().find(|g| g.app_id == id) {
+                        crate::cdp::merge(game, files);
+                    }
+                    self.web.insert(id, WebState::Loaded);
+                }
+                Some(Err(WebError::LoginRequired)) => {
+                    self.web.insert(id, WebState::LoginRequired);
+                }
+                Some(Err(WebError::Failed(e))) => {
+                    self.web.insert(id, WebState::Failed(e));
+                }
+                None => {
+                    self.web.remove(&id);
+                }
+            }
             self.live.insert(id, state);
+        }
+    }
+
+    /// Whether writes can reach Steam now (always in the demo).
+    pub fn steam_up(&self) -> bool {
+        self.is_demo()
+            || matches!(
+                self.steam.state(),
+                SteamState::RunningNoDebug | SteamState::DebugReady
+            )
+    }
+
+    pub fn account_id(&self) -> Option<u32> {
+        match &self.source {
+            Source::Steam { account_id, .. } => Some(*account_id),
+            _ => None,
+        }
+    }
+
+    /// Starts a change to Steam data for the current game on a background thread.
+    /// Returns false (with a message) when another change is still running.
+    pub fn start_job(
+        &mut self,
+        ctx: &egui::Context,
+        kind: JobKind,
+        restart_after: bool,
+        work: impl FnOnce(&Target) -> Outcome + Send + 'static,
+    ) -> bool {
+        if self.job.is_some() {
+            let text = self.s().job_busy;
+            self.toast(ToastKind::Info, text);
+            return false;
+        }
+        let Some(app_id) = self.current_game().map(|g| g.app_id) else {
+            return false;
+        };
+        let target = Target {
+            app_id,
+            account_id: self.account_id(),
+            s: self.s(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work(&target));
+            repaint.request_repaint();
+        });
+        self.job = Some(Job {
+            app_id,
+            kind,
+            restart_after,
+            rx,
+        });
+        true
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let Ok(outcome) = job.rx.try_recv() else {
+            return;
+        };
+        let (app_id, kind, restart_after) = (job.app_id, job.kind, job.restart_after);
+        self.job = None;
+        let s = self.s();
+        let label = self.job_label(kind);
+        let backup = matches!(kind, JobKind::Delete | JobKind::Upload);
+        let (toast_kind, text) = job_summary(s, label, &outcome, backup);
+        self.toast(toast_kind, text);
+        // Only what Steam confirmed leaves the pending bar, and only for the game it was
+        // applied to: rejected items and anything staged since stay.
+        if kind == JobKind::Apply && self.current_game().is_some_and(|g| g.app_id == app_id) {
+            for id in &outcome.done_ids {
+                self.pending_ach.remove(id);
+                self.pending_stats.remove(id);
+            }
+        }
+        let changed_files = matches!(kind, JobKind::Upload | JobKind::Delete | JobKind::Forget);
+        if changed_files && outcome.done > 0 {
+            if restart_after {
+                self.restart_hint = None;
+                self.restart_steam();
+            } else {
+                self.restart_hint = Some(app_id);
+            }
+            // The library re-reads remotecache.vdf and the disk; the live read follows.
+            self.reload_library(ctx);
+        } else if kind == JobKind::Apply && self.current_game().is_some_and(|g| g.app_id == app_id)
+        {
+            self.start_live(ctx, true);
+        }
+    }
+
+    pub fn job_label(&self, kind: JobKind) -> &'static str {
+        let s = self.s();
+        match kind {
+            JobKind::Apply => s.apply_changes,
+            JobKind::Upload => s.upload,
+            JobKind::Download => s.download,
+            JobKind::Backup => s.backup_all,
+            JobKind::Delete => s.delete,
+            JobKind::Forget => s.forget,
         }
     }
 
@@ -565,15 +732,9 @@ impl RerunApp {
         });
     }
 
-    /// Reports an action that changes Steam data as not performed: a demo in the design
-    /// screenshots, and not yet supported with real data.
+    /// Demo only: reports that an action was not performed on the fictional data.
     pub fn demo_toast(&mut self, action: &str) {
-        let template = if self.is_demo() {
-            self.s().demo_action
-        } else {
-            self.s().read_only_action
-        };
-        let text = crate::i18n::fmt(template, &[("action", action)]);
+        let text = crate::i18n::fmt(self.s().demo_action, &[("action", action)]);
         self.toast(ToastKind::Info, text);
     }
 
@@ -675,6 +836,7 @@ impl eframe::App for RerunApp {
         self.poll_library();
         self.poll_live();
         self.poll_app_id();
+        self.poll_job(&ctx);
         self.start_live(&ctx, false);
         self.handle_steam_errors();
         self.auto_debug();
@@ -742,6 +904,46 @@ impl eframe::App for RerunApp {
         }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
+}
+
+/// The result toast of a finished job. `backup` says the folder holds backups (delete,
+/// upload) rather than the files the user asked for (download, back up all).
+pub fn job_summary(s: &Strings, label: &str, o: &Outcome, backup: bool) -> (ToastKind, String) {
+    use crate::i18n::fmt;
+    if let Some(err) = &o.error {
+        return (
+            ToastKind::Error,
+            fmt(s.job_failed, &[("action", label), ("err", err)]),
+        );
+    }
+    if o.done == 0 && o.failed.is_empty() {
+        return (ToastKind::Info, fmt(s.job_nothing, &[("action", label)]));
+    }
+    let mut text = s.job_done.fmt(o.done, &[("action", label)]);
+    if let Some((name, err)) = o.failed.first() {
+        text.push(' ');
+        text.push_str(
+            &s.job_some_failed
+                .fmt(o.failed.len(), &[("name", name), ("err", err)]),
+        );
+    }
+    if let Some(folder) = &o.folder
+        && o.done > 0
+    {
+        let template = if backup {
+            s.job_backup_in
+        } else {
+            s.job_saved_to
+        };
+        text.push(' ');
+        text.push_str(&fmt(template, &[("folder", &folder.display().to_string())]));
+    }
+    let kind = if o.failed.is_empty() {
+        ToastKind::Success
+    } else {
+        ToastKind::Error
+    };
+    (kind, text)
 }
 
 /// Errors stay until dismissed; other toasts last longer when their text is longer.

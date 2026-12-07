@@ -5,8 +5,9 @@ use egui_phosphor::regular as icon;
 
 use super::chrome::preview_label;
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{self, Dialog, Preview, RerunApp, ThemeChoice, ToastKind};
+use crate::app::{self, Dialog, JobKind, Preview, RerunApp, ThemeChoice, ToastKind};
 use crate::i18n::Lang;
+use crate::ops;
 use crate::theme::{font, radius, space};
 
 const DIALOG_W: f32 = 440.0;
@@ -124,6 +125,22 @@ impl RerunApp {
                         &mut self.dialog_restart,
                     )),
                 ),
+                Dialog::UploadReplace => {
+                    let names = self.pending_upload_replaced();
+                    let body =
+                        crate::i18n::fmt(s.confirm_upload_body, &[("names", &names.join(", "))]);
+                    confirm_body(
+                        ui,
+                        icon::UPLOAD_SIMPLE,
+                        &s.confirm_upload_title.fmt(names.len(), &[]),
+                        &body,
+                        s.confirm_upload_action,
+                        true,
+                        s.cancel,
+                        just_opened,
+                        None,
+                    )
+                }
                 Dialog::Forget => confirm_body(
                     ui,
                     icon::ERASER,
@@ -199,15 +216,22 @@ impl RerunApp {
         };
         match choice {
             Choice::None => {}
-            Choice::Cancel => self.dialog = None,
+            Choice::Cancel => {
+                self.dialog = None;
+                self.pending_upload.clear();
+            }
             Choice::Confirm => {
                 self.dialog = None;
                 match dialog {
-                    Dialog::Delete => self.finish_file_action(true),
-                    Dialog::Forget => self.finish_file_action(false),
+                    Dialog::Delete => self.finish_file_action(ctx, true),
+                    Dialog::Forget => self.finish_file_action(ctx, false),
                     Dialog::LockAll => self.stage_all_achievements(false),
                     Dialog::ResetStats => self.stage_reset_stats(),
-                    Dialog::Apply => self.apply_pending(),
+                    Dialog::Apply => self.apply_pending(ctx),
+                    Dialog::UploadReplace => {
+                        let sources = std::mem::take(&mut self.pending_upload);
+                        self.start_upload(ctx, sources);
+                    }
                     Dialog::Restart => self.restart_steam(),
                     Dialog::Settings => {}
                 }
@@ -215,12 +239,35 @@ impl RerunApp {
         }
     }
 
+    /// Names of the cloud files the waiting upload would replace.
+    fn pending_upload_replaced(&self) -> Vec<String> {
+        let existing = self
+            .current_game()
+            .map(|g| g.files.clone())
+            .unwrap_or_default();
+        ops::replaced_by_upload(&self.pending_upload, &existing)
+    }
+
     /// Runs delete or forget, saves the restart choice, and shows one toast.
-    fn finish_file_action(&mut self, delete: bool) {
+    fn finish_file_action(&mut self, ctx: &egui::Context, delete: bool) {
         self.settings.restart_after_file_changes = self.dialog_restart;
         if !self.is_demo() {
-            let s = self.s();
-            self.demo_toast(if delete { s.delete } else { s.forget });
+            let files = self.selected_files();
+            let kind = if delete {
+                JobKind::Delete
+            } else {
+                JobKind::Forget
+            };
+            let started = self.start_job(ctx, kind, self.dialog_restart, move |t| {
+                if delete {
+                    ops::delete(t, &files)
+                } else {
+                    ops::forget(t, &files)
+                }
+            });
+            if started {
+                self.file_selection.clear();
+            }
             return;
         }
         let mut text = self.apply_file_action(delete);

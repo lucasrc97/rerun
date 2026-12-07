@@ -53,7 +53,7 @@ impl DevShot {
         }
         if var("RERUN_SELECT") == "1" {
             if let Some(g) = app.current_game() {
-                let picks: Vec<String> = g.files.iter().take(2).map(|f| f.path.clone()).collect();
+                let picks: Vec<String> = g.files.iter().take(2).map(|f| f.key()).collect();
                 app.file_selection.extend(picks);
             }
             let ids: Vec<(String, bool)> = app

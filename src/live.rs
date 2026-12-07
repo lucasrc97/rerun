@@ -1,8 +1,10 @@
-//! Live achievements and stats, read through the Steam client by `rerun-worker`.
+//! Talks to the Steam client through `rerun-worker`.
 //!
-//! Steam binds a process to one App ID, so each game is read by a short-lived worker
-//! process (shipped next to the main executable). The local cache that `library` reads is
-//! often empty for games not played recently; the worker gives the true progress.
+//! Steam binds a process to one App ID, so each request runs a short-lived worker process
+//! (shipped next to the main executable): one JSON request on stdin, one JSON reply on
+//! stdout. Reads give exact achievement progress (the local cache that `library` reads is
+//! often empty) and the Steam Cloud API file list; writes apply achievements, stats and
+//! cloud file changes.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -11,8 +13,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
 
-use crate::model::{Achievement, Date, Game, StatValue};
+use crate::cdp::{WebError, WebFile};
+use crate::model::{Achievement, CloudFile, Date, Game, StatValue, SyncState};
 
 #[derive(Debug, Deserialize)]
 pub struct WorkerAchievement {
@@ -39,12 +44,35 @@ pub struct WorkerStat {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct WorkerFile {
+    pub name: String,
+    pub size: u64,
+    pub timestamp: i64,
+    pub persisted: bool,
+    pub exists: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkerCloud {
+    pub quota_total: Option<u64>,
+    pub files: Vec<WorkerFile>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct WorkerOutput {
     pub achievements: Vec<WorkerAchievement>,
     pub stats: Vec<WorkerStat>,
+    pub cloud: Option<WorkerCloud>,
 }
 
-/// Why a worker could not run; `Missing` gets its own localized message.
+/// Per-item outcome of a write.
+#[derive(Debug, Default, Deserialize)]
+pub struct BatchReply {
+    pub done: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Why a worker could not run; `Missing` and `Timeout` get localized messages.
 #[derive(Debug)]
 pub enum LiveError {
     Missing,
@@ -53,9 +81,11 @@ pub enum LiveError {
     Failed(String),
 }
 
-/// Longest a worker may run; it has its own shorter Steam timeouts, so this only
-/// catches a worker stuck inside the Steam client.
+/// Longest a read or a stats write may run; the worker has its own shorter Steam
+/// timeouts, so this only catches a worker stuck inside the Steam client.
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cloud transfers move whole files, so they get longer.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn worker_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -67,33 +97,76 @@ fn worker_path() -> Option<PathBuf> {
     Some(exe.parent()?.join(name)).filter(|p| p.is_file())
 }
 
-/// The stdin lines that tell the worker which stats to read and how.
-fn stat_request(game: &Game) -> String {
-    game.stats
+/// The read request: which stats to read and how.
+fn read_request(game: &Game) -> serde_json::Value {
+    let stats: Vec<_> = game
+        .stats
         .iter()
-        .map(|s| match s.value {
-            StatValue::Int(_) => format!("i {}\n", s.id),
-            StatValue::Float(_) => format!("f {}\n", s.id),
-        })
-        .collect()
+        .map(|s| json!({"id": s.id, "float": matches!(s.value, StatValue::Float(_))}))
+        .collect();
+    json!({"cmd": "read", "stats": stats})
 }
 
-/// Starts the worker for `game` on a background thread; `repaint` runs when it finishes.
-pub fn spawn(
+/// The apply request for staged achievement and stat changes.
+pub fn apply_request(
+    achievements: &[(String, bool)],
+    stats: &[(String, StatValue)],
+) -> serde_json::Value {
+    let stats: Vec<_> = stats
+        .iter()
+        .map(|(id, v)| match v {
+            StatValue::Int(i) => json!({"id": id, "int": i}),
+            StatValue::Float(f) => json!({"id": id, "float": f}),
+        })
+        .collect();
+    json!({"cmd": "apply", "achievements": achievements, "stats": stats})
+}
+
+/// Runs one worker request and waits for its reply. Blocks: call it off the UI thread.
+/// `account_id` makes the worker refuse to act for a different signed-in account.
+pub fn call<T: DeserializeOwned>(
+    app_id: u32,
+    account_id: Option<u32>,
+    mut request: serde_json::Value,
+) -> Result<T, LiveError> {
+    if let (Some(id), Some(obj)) = (account_id, request.as_object_mut()) {
+        obj.insert("account_id".into(), json!(id));
+    }
+    let timeout = match request["cmd"].as_str() {
+        Some("cloud_read" | "cloud_write") => TRANSFER_TIMEOUT,
+        _ => WORKER_TIMEOUT,
+    };
+    run(app_id, &request.to_string(), timeout)
+}
+
+/// What a read brought back: the worker's answer, and the web file list when Steam was
+/// in debug mode.
+pub struct ReadResult {
+    pub worker: Result<WorkerOutput, LiveError>,
+    pub web: Option<Result<Vec<WebFile>, WebError>>,
+}
+
+/// Reads a game's achievements, stats and cloud files on a background thread;
+/// `repaint` runs when it finishes.
+pub fn spawn_read(
     game: &Game,
+    account_id: Option<u32>,
+    with_web: bool,
     repaint: impl Fn() + Send + 'static,
-) -> Receiver<Result<WorkerOutput, LiveError>> {
+) -> Receiver<ReadResult> {
     let (tx, rx) = mpsc::channel();
     let app_id = game.app_id;
-    let request = stat_request(game);
+    let request = read_request(game);
     std::thread::spawn(move || {
-        let _ = tx.send(run(app_id, &request));
+        let worker = call(app_id, account_id, request);
+        let web = with_web.then(|| crate::cdp::list_files(app_id));
+        let _ = tx.send(ReadResult { worker, web });
         repaint();
     });
     rx
 }
 
-fn run(app_id: u32, request: &str) -> Result<WorkerOutput, LiveError> {
+fn run<T: DeserializeOwned>(app_id: u32, request: &str, timeout: Duration) -> Result<T, LiveError> {
     let path = worker_path().ok_or(LiveError::Missing)?;
     let mut cmd = Command::new(path);
     cmd.arg(app_id.to_string())
@@ -111,6 +184,7 @@ fn run(app_id: u32, request: &str) -> Result<WorkerOutput, LiveError> {
         stdin
             .write_all(request.as_bytes())
             .map_err(|e| LiveError::Failed(e.to_string()))?;
+        // Dropping stdin closes it, so the worker sees the end of the request.
     }
     // Read both pipes on their own threads so a full pipe cannot stall the worker.
     let stdout = drain(child.stdout.take());
@@ -119,7 +193,7 @@ fn run(app_id: u32, request: &str) -> Result<WorkerOutput, LiveError> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() > WORKER_TIMEOUT => {
+            Ok(None) if start.elapsed() > timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(LiveError::Timeout);
@@ -159,14 +233,17 @@ fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::Joi
     })
 }
 
-/// Applies live progress to `game`. Names and descriptions from the local schema win,
-/// since they follow rerun's language; the worker's follow the Steam client's.
+/// Applies a read to `game`. Names and descriptions from the local schema win, since
+/// they follow rerun's language; the worker's follow the Steam client's.
 pub fn merge(game: &mut Game, live: WorkerOutput) {
     // An empty answer means Steam listed nothing, not that the game lost its achievements.
     if !live.achievements.is_empty() {
         merge_achievements(game, live.achievements);
     }
     merge_stats(game, live.stats);
+    if let Some(cloud) = live.cloud {
+        merge_cloud(game, cloud);
+    }
 }
 
 fn merge_achievements(game: &mut Game, live: Vec<WorkerAchievement>) {
@@ -187,6 +264,7 @@ fn merge_achievements(game: &mut Game, live: Vec<WorkerAchievement>) {
                 .flatten(),
             hidden: w.hidden,
             global_percent: w.global_percent,
+            protected: known.is_some_and(|a| a.protected),
             id: w.id,
         });
     }
@@ -204,6 +282,52 @@ fn merge_stats(game: &mut Game, live: Vec<WorkerStat>) {
             };
         }
     }
+}
+
+/// The Steam Cloud API sees only root 0 files; Auto-Cloud files keep their local entry.
+fn merge_cloud(game: &mut Game, cloud: WorkerCloud) {
+    if let Some(total) = cloud.quota_total.filter(|t| *t > 0) {
+        game.cloud_quota = Some(total);
+    }
+    let remote_dir = game.files.iter().find(|f| f.root_id == 0).and_then(|f| {
+        let local = f.local.as_ref()?;
+        let depth = f.path.split('/').count();
+        local.ancestors().nth(depth).map(PathBuf::from)
+    });
+    for w in cloud.files {
+        let sync = if !w.persisted {
+            SyncState::LocalOnly
+        } else if w.exists {
+            SyncState::Synced
+        } else {
+            SyncState::CloudOnly
+        };
+        let modified = Date::from_unix(w.timestamp).unwrap_or(Date::new(1970, 1, 1, 0, 0));
+        match game
+            .files
+            .iter_mut()
+            .find(|f| f.root_id == 0 && f.path.eq_ignore_ascii_case(&w.name))
+        {
+            Some(f) => {
+                f.size = w.size;
+                f.modified = modified;
+                f.sync = sync;
+            }
+            None => game.files.push(CloudFile {
+                local: remote_dir
+                    .as_ref()
+                    .map(|d| d.join(crate::ops::safe_relative(&w.name))),
+                path: w.name,
+                root: crate::library::root_label(0),
+                size: w.size,
+                modified,
+                sync,
+                root_id: 0,
+                url: None,
+            }),
+        }
+    }
+    game.files.sort_by_key(|f| f.path.to_lowercase());
 }
 
 #[cfg(test)]
@@ -226,6 +350,7 @@ mod tests {
                 unlocked_at: None,
                 hidden: false,
                 global_percent: None,
+                protected: false,
             }],
             stats: vec![
                 Stat {
@@ -233,12 +358,14 @@ mod tests {
                     name: "Kills".into(),
                     value: StatValue::Int(0),
                     increment_only: true,
+                    protected: false,
                 },
                 Stat {
                     id: "dist".into(),
                     name: "Distance".into(),
                     value: StatValue::Float(0.0),
                     increment_only: false,
+                    protected: false,
                 },
             ],
         }
@@ -249,7 +376,7 @@ mod tests {
         let json = r#"{"achievements":[
             {"id":"A","name":"Steam name","description":"d","hidden":false,"unlocked":true,"unlocked_at":1700000000,"global_percent":12.5},
             {"id":"B","name":"","description":"","hidden":true,"unlocked":false,"unlocked_at":0,"global_percent":null}],
-            "stats":[{"id":"kills","value":42},{"id":"dist","value":3.5},{"id":"unknown","value":1}]}"#;
+            "stats":[{"id":"kills","value":42},{"id":"dist","value":3.5},{"id":"unknown","value":1}],"cloud":null}"#;
         let out: WorkerOutput = serde_json::from_str(json).unwrap();
         let mut g = game();
         merge(&mut g, out);
@@ -276,7 +403,51 @@ mod tests {
     }
 
     #[test]
-    fn stat_request_marks_types() {
-        assert_eq!(stat_request(&game()), "i kills\nf dist\n");
+    fn requests_mark_stat_types() {
+        let read = read_request(&game());
+        assert_eq!(read["cmd"], "read");
+        assert_eq!(read["stats"][0]["float"], false);
+        assert_eq!(read["stats"][1]["float"], true);
+        let apply = apply_request(
+            &[("A".into(), true)],
+            &[
+                ("kills".into(), StatValue::Int(3)),
+                ("dist".into(), StatValue::Float(1.5)),
+            ],
+        );
+        assert_eq!(apply["achievements"][0][1], true);
+        assert_eq!(apply["stats"][0]["int"], 3);
+        assert_eq!(apply["stats"][1]["float"], 1.5);
+    }
+
+    #[test]
+    fn cloud_api_files_merge_into_root_zero() {
+        let mut g = game();
+        g.files.push(CloudFile {
+            path: "save/a.sav".into(),
+            root: "Steam Cloud".into(),
+            size: 1,
+            modified: Date::new(2020, 1, 1, 0, 0),
+            sync: SyncState::Pending,
+            root_id: 0,
+            local: Some(PathBuf::from("/steam/remote/save/a.sav")),
+            url: None,
+        });
+        let out: WorkerOutput = serde_json::from_str(
+            r#"{"achievements":[],"stats":[],"cloud":{"quota_total":100,"files":[
+            {"name":"save/a.sav","size":9,"timestamp":1700000000,"persisted":true,"exists":true},
+            {"name":"save/b.sav","size":5,"timestamp":1700000000,"persisted":true,"exists":false}]}}"#,
+        )
+        .unwrap();
+        merge(&mut g, out);
+        assert_eq!(g.cloud_quota, Some(100));
+        assert_eq!(g.files.len(), 2);
+        assert_eq!(g.files[0].size, 9);
+        assert_eq!(g.files[0].sync, SyncState::Synced);
+        assert_eq!(g.files[1].sync, SyncState::CloudOnly);
+        assert_eq!(
+            g.files[1].local.as_deref(),
+            Some(std::path::Path::new("/steam/remote/save/b.sav"))
+        );
     }
 }

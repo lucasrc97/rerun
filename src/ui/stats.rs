@@ -47,7 +47,7 @@ impl RerunApp {
 
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_reset = stats.iter().any(|st| !st.increment_only);
+                let can_reset = stats.iter().any(|st| !st.increment_only && !st.protected);
                 let hint = if can_reset {
                     s.confirm_reset_body
                 } else {
@@ -116,10 +116,15 @@ impl RerunApp {
                             }
                         });
                         row.col(|ui| {
+                            // Server-only stats are shown but cannot be edited.
+                            if st.protected {
+                                ui.disable();
+                            }
                             let changed = match &mut value {
                                 StatValue::Int(v) => ui
                                     .add(egui::DragValue::new(v).speed(1.0))
                                     .on_hover_text(&st.name)
+                                    .on_disabled_hover_text(s.protected_hint)
                                     .changed(),
                                 StatValue::Float(v) => ui
                                     .add(
@@ -133,6 +138,7 @@ impl RerunApp {
                                             .custom_parser(|t| i18n::parse_decimal(t, lang)),
                                     )
                                     .on_hover_text(&st.name)
+                                    .on_disabled_hover_text(s.protected_hint)
                                     .changed(),
                             };
                             if changed {
@@ -157,6 +163,10 @@ impl RerunApp {
                             ui.label(small_muted(ui, t));
                         });
                         row.col(|ui| {
+                            if st.protected {
+                                widgets::badge(ui, icon::SHIELD, s.protected, p.on_surface_muted)
+                                    .on_hover_text(s.protected_hint);
+                            }
                             if st.increment_only {
                                 widgets::badge(
                                     ui,
@@ -197,6 +207,7 @@ mod tests {
             name: "S".into(),
             value,
             increment_only,
+            protected: false,
         }
     }
 

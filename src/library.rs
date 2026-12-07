@@ -338,14 +338,24 @@ fn read_cloud_files(user_dir: &Path, app_id: u32, install_dir: Option<&Path>) ->
     let Some(app) = kv.get(&app_id.to_string()) else {
         return Vec::new();
     };
-    parse_remotecache(app, |root, rel| {
-        root_dir(root, user_dir, app_id, install_dir).map(|d| d.join(rel).is_file())
-    })
+    parse_remotecache(
+        app,
+        // Cleaned, so a file can only resolve inside its root folder (deletes act on it).
+        |root, rel| {
+            root_dir(root, user_dir, app_id, install_dir)
+                .map(|d| d.join(crate::ops::safe_relative(rel)))
+        },
+        |p| p.is_file(),
+    )
 }
 
-/// Turns a remotecache block into files. `local_exists(root, path)` returns None when
-/// the root folder cannot be resolved on this system.
-fn parse_remotecache(app: &Kv, local_exists: impl Fn(i64, &str) -> Option<bool>) -> Vec<CloudFile> {
+/// Turns a remotecache block into files. `resolve(root, path)` gives the file's place on
+/// disk, or None when the root folder is unknown on this system.
+fn parse_remotecache(
+    app: &Kv,
+    resolve: impl Fn(i64, &str) -> Option<PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<CloudFile> {
     let mut files: Vec<CloudFile> = app
         .entries()
         .iter()
@@ -360,7 +370,8 @@ fn parse_remotecache(app: &Kv, local_exists: impl Fn(i64, &str) -> Option<bool>)
                 .i64_at("time")
                 .or_else(|| entry.i64_at("remotetime"))?;
             let syncstate = entry.i64_at("syncstate").unwrap_or(0);
-            let sync = match local_exists(root, path) {
+            let local = resolve(root, path);
+            let sync = match local.as_deref().map(&exists) {
                 Some(false) => SyncState::CloudOnly,
                 _ if syncstate == 1 => SyncState::Synced,
                 _ => SyncState::Pending,
@@ -371,6 +382,9 @@ fn parse_remotecache(app: &Kv, local_exists: impl Fn(i64, &str) -> Option<bool>)
                 size,
                 modified: Date::from_unix(time).unwrap_or(Date::new(1970, 1, 1, 0, 0)),
                 sync,
+                root_id: root,
+                local,
+                url: None,
             })
         })
         .collect();
@@ -482,6 +496,8 @@ fn parse_stats(
                         unlocked_at: if unlocked { unlocked_at } else { None },
                         hidden: display.and_then(|d| d.i64_at("hidden")) == Some(1),
                         global_percent: None,
+                        // SAM's rule: either of the two low bits means server-only.
+                        protected: def.i64_at("permission").unwrap_or(0) & 3 != 0,
                     });
                 }
             }
@@ -498,6 +514,7 @@ fn parse_stats(
                     id,
                     value,
                     increment_only: stat.i64_at("incrementonly") == Some(1),
+                    protected: stat.i64_at("permission").unwrap_or(0) & 2 != 0,
                 });
             }
             _ => {}
@@ -522,10 +539,11 @@ mod tests {
         )
         .unwrap();
         let app = kv.get("10").unwrap();
-        let files = parse_remotecache(app, |root, path| match root {
-            0 => Some(path == "saves/a.sav"),
-            _ => None,
-        });
+        let files = parse_remotecache(
+            app,
+            |root, path| (root == 0).then(|| PathBuf::from(path)),
+            |p| p == Path::new("saves/a.sav"),
+        );
         assert_eq!(files.len(), 3);
         let by = |p: &str| files.iter().find(|f| f.path == p).unwrap();
         assert_eq!(by("saves/a.sav").sync, SyncState::Synced);

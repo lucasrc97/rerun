@@ -7,9 +7,10 @@ use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
 
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{Dialog, FileView, RerunApp};
+use crate::app::{Dialog, FileView, JobKind, RerunApp, WebState};
 use crate::i18n::{self, Strings};
 use crate::model::{CloudFile, SyncState};
+use crate::ops;
 use crate::steam::SteamState;
 use crate::theme::{Palette, font, size, space};
 
@@ -86,7 +87,7 @@ impl RerunApp {
         let visible: Vec<&CloudFile> = files.iter().filter(|f| filter.matches(&f.path)).collect();
         // Actions only ever apply to files the user can see.
         self.file_selection
-            .retain(|path| visible.iter().any(|f| &f.path == path));
+            .retain(|key| visible.iter().any(|f| &f.key() == key));
         let selected_n = self.file_selection.len();
 
         if self.restart_hint.is_some() && self.restart_hint == self.current_game().map(|g| g.app_id)
@@ -123,6 +124,59 @@ impl RerunApp {
             }
             if close {
                 self.restart_hint = None;
+            }
+            ui.add_space(space::SM);
+        }
+
+        let web_state = self.current_game().and_then(|g| self.web.get(&g.app_id));
+        let login = matches!(web_state, Some(WebState::LoginRequired));
+        let reading = matches!(self.current_live(), Some(crate::app::Live::Loading(_)));
+        let web_note = match web_state {
+            Some(WebState::LoginRequired) => Some(s.web_login_required.to_owned()),
+            Some(WebState::Failed(err)) => Some(i18n::fmt(s.web_failed, &[("err", err)])),
+            _ => None,
+        };
+        if let Some(note) = web_note.filter(|_| !self.is_demo()) {
+            let mut open = false;
+            let mut retry = false;
+            widgets::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(icon::WARNING)
+                            .color(p.warning)
+                            .size(font::ICON_MD),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if reading {
+                            ui.add(egui::Spinner::new());
+                        } else {
+                            retry = ui
+                                .button(icon_text(icon::ARROWS_CLOCKWISE, s.retry))
+                                .clicked();
+                        }
+                        if login {
+                            open = ui
+                                .button(icon_text(icon::ARROW_SQUARE_OUT, s.open_in_steam))
+                                .clicked();
+                        }
+                        ui.with_layout(
+                            Layout::left_to_right(Align::Center).with_main_wrap(true),
+                            |ui| {
+                                ui.add(egui::Label::new(widgets::muted(ui, &note)).wrap());
+                            },
+                        );
+                    });
+                });
+            });
+            if open {
+                // Steam's own browser signs in to the store, which the web list needs.
+                widgets::open_external(
+                    "steam://openurl/https://store.steampowered.com/account/remotestorage",
+                );
+            }
+            if retry {
+                let ctx = ui.ctx().clone();
+                self.start_live(&ctx, true);
             }
             ui.add_space(space::SM);
         }
@@ -188,12 +242,8 @@ impl RerunApp {
             ui.ctx().request_repaint();
         }
         if let Some(a) = action {
-            if a == self.s().refresh && !self.is_demo() {
-                let ctx = ui.ctx().clone();
-                self.reload_library(&ctx);
-            } else {
-                self.demo_toast(a);
-            }
+            let ctx = ui.ctx().clone();
+            self.file_action(&ctx, a);
         }
         ui.add_space(space::XS);
 
@@ -215,9 +265,12 @@ impl RerunApp {
         if no_text_focus && self.dialog.is_none() {
             let select_all = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
             if ui.input_mut(|i| i.consume_shortcut(&select_all)) {
-                self.file_selection = visible.iter().map(|f| f.path.clone()).collect();
+                self.file_selection = visible.iter().map(|f| f.key()).collect();
             }
-            if !self.file_selection.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+            if !self.file_selection.is_empty()
+                && self.job.is_none()
+                && ui.input(|i| i.key_pressed(egui::Key::Delete))
+            {
                 self.dialog = Some(Dialog::Delete);
             }
         }
@@ -231,21 +284,20 @@ impl RerunApp {
         // Selection summary line above the list.
         let sel_size: u64 = files
             .iter()
-            .filter(|f| self.file_selection.contains(&f.path))
+            .filter(|f| self.file_selection.contains(&f.key()))
             .map(|f| f.size)
             .sum();
         ui.horizontal(|ui| {
             let all = visible
                 .iter()
-                .all(|f| self.file_selection.contains(&f.path));
+                .all(|f| self.file_selection.contains(&f.key()));
             let mut all_box = all;
             if ui.checkbox(&mut all_box, s.select_all).changed() {
                 if all_box {
-                    self.file_selection
-                        .extend(visible.iter().map(|f| f.path.clone()));
+                    self.file_selection.extend(visible.iter().map(|f| f.key()));
                 } else {
                     for f in &visible {
-                        self.file_selection.remove(&f.path);
+                        self.file_selection.remove(&f.key());
                     }
                 }
             }
@@ -309,7 +361,7 @@ impl RerunApp {
             .body(|body| {
                 body.rows(ROW_H, visible.len(), |mut row| {
                     let f = visible[row.index()];
-                    let mut checked = self.file_selection.contains(&f.path);
+                    let mut checked = self.file_selection.contains(&f.key());
                     row.set_selected(checked);
                     row.col(|ui| {
                         let r = ui.add(egui::Checkbox::without_text(&mut checked));
@@ -318,7 +370,7 @@ impl RerunApp {
                             egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, &name)
                         });
                         if r.on_hover_text(&f.path).changed() {
-                            toggled = Some(f.path.clone());
+                            toggled = Some(f.key());
                         }
                     });
                     row.col(|ui| {
@@ -341,7 +393,7 @@ impl RerunApp {
                         widgets::badge(ui, g, t, c);
                     });
                     if row.response().clicked() {
-                        toggled = Some(f.path.clone());
+                        toggled = Some(f.key());
                     }
                 });
             });
@@ -380,7 +432,7 @@ impl RerunApp {
                     .show(ui, |ui| {
                         for f in items {
                             ui.horizontal(|ui| {
-                                let mut checked = self.file_selection.contains(&f.path);
+                                let mut checked = self.file_selection.contains(&f.key());
                                 let r = ui.add(egui::Checkbox::without_text(&mut checked));
                                 let name = s.select_file_named.replace("{name}", &f.path);
                                 r.widget_info(|| {
@@ -393,9 +445,9 @@ impl RerunApp {
                                 });
                                 if r.changed() {
                                     if checked {
-                                        self.file_selection.insert(f.path.clone());
+                                        self.file_selection.insert(f.key());
                                     } else {
-                                        self.file_selection.remove(&f.path);
+                                        self.file_selection.remove(&f.key());
                                     }
                                 }
                                 ui.label(
@@ -420,25 +472,52 @@ impl RerunApp {
         action: &mut Option<&'static str>,
     ) {
         let s = self.s();
-        if widgets::tool_button(ui, icon::UPLOAD_SIMPLE, s.upload, true, "").clicked() {
+        // One change at a time: write actions wait for the running one. Upload and
+        // Forget need Steam itself; downloads and deletes of Auto-Cloud files don't.
+        let idle = self.job.is_none();
+        let steam_up = self.steam_up();
+        let reason = |base: &'static str, needs_steam: bool, needs_selection: bool| {
+            if !idle {
+                s.job_busy
+            } else if needs_steam && !steam_up {
+                s.steam_needed
+            } else if needs_selection && selected_n == 0 {
+                s.select_files_first
+            } else {
+                base
+            }
+        };
+        if widgets::tool_button(
+            ui,
+            icon::UPLOAD_SIMPLE,
+            s.upload,
+            idle && steam_up,
+            reason(s.upload_hint, true, false),
+        )
+        .clicked()
+        {
             *action = Some(s.upload);
         }
         if widgets::tool_button(
             ui,
             icon::DOWNLOAD_SIMPLE,
             s.download,
-            selected_n > 0,
-            if selected_n > 0 {
-                ""
-            } else {
-                s.select_files_first
-            },
+            idle && selected_n > 0,
+            reason("", false, true),
         )
         .clicked()
         {
             *action = Some(s.download);
         }
-        if widgets::tool_button(ui, icon::ARCHIVE, s.backup_all, has_files, "").clicked() {
+        if widgets::tool_button(
+            ui,
+            icon::ARCHIVE,
+            s.backup_all,
+            has_files && idle,
+            reason("", false, false),
+        )
+        .clicked()
+        {
             *action = Some(s.backup_all);
         }
         ui.separator();
@@ -446,12 +525,8 @@ impl RerunApp {
             ui,
             icon::TRASH,
             s.delete,
-            selected_n > 0,
-            if selected_n > 0 {
-                s.delete_hint
-            } else {
-                s.select_files_first
-            },
+            idle && selected_n > 0,
+            reason(s.delete_hint, false, true),
         )
         .clicked()
         {
@@ -461,12 +536,8 @@ impl RerunApp {
             ui,
             icon::ERASER,
             s.forget,
-            selected_n > 0,
-            if selected_n > 0 {
-                s.forget_hint
-            } else {
-                s.select_files_first
-            },
+            idle && steam_up && selected_n > 0,
+            reason(s.forget_hint, true, true),
         )
         .clicked()
         {
@@ -501,18 +572,88 @@ impl RerunApp {
         );
     }
 
+    /// The files the user selected, in the current game.
+    pub(crate) fn selected_files(&self) -> Vec<CloudFile> {
+        self.current_game()
+            .map(|g| {
+                g.files
+                    .iter()
+                    .filter(|f| self.file_selection.contains(&f.key()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Runs a toolbar action: refresh, upload, download or back up.
+    fn file_action(&mut self, ctx: &egui::Context, action: &'static str) {
+        let s = self.s();
+        if self.is_demo() {
+            self.demo_toast(action);
+            return;
+        }
+        if action == s.refresh {
+            self.reload_library(ctx);
+        } else if action == s.upload {
+            let Some(sources) = rfd::FileDialog::new()
+                .set_title(s.upload_title)
+                .pick_files()
+            else {
+                return;
+            };
+            let existing = self
+                .current_game()
+                .map(|g| g.files.clone())
+                .unwrap_or_default();
+            if ops::replaced_by_upload(&sources, &existing).is_empty() {
+                self.start_upload(ctx, sources);
+            } else {
+                // Replacing a cloud file is destructive: confirm, naming the files.
+                self.pending_upload = sources;
+                self.dialog = Some(Dialog::UploadReplace);
+            }
+        } else if action == s.download {
+            let files = self.selected_files();
+            let Some(dest) = rfd::FileDialog::new()
+                .set_title(s.download_title)
+                .pick_folder()
+            else {
+                return;
+            };
+            self.start_job(ctx, JobKind::Download, false, move |t| {
+                ops::download(t, &files, &dest)
+            });
+        } else if action == s.backup_all {
+            let files = self
+                .current_game()
+                .map(|g| g.files.clone())
+                .unwrap_or_default();
+            self.start_job(ctx, JobKind::Backup, false, move |t| ops::backup(t, &files));
+        }
+    }
+
+    pub(crate) fn start_upload(&mut self, ctx: &egui::Context, sources: Vec<std::path::PathBuf>) {
+        let existing = self
+            .current_game()
+            .map(|g| g.files.clone())
+            .unwrap_or_default();
+        self.start_job(ctx, JobKind::Upload, false, move |t| {
+            ops::upload(t, &sources, &existing)
+        });
+    }
+
     /// Demo: applies delete or forget to the mock data and returns the toast text.
     pub(crate) fn apply_file_action(&mut self, delete: bool) -> String {
         let selection = std::mem::take(&mut self.file_selection);
         let n = selection.len();
         if let Some(game) = self.current_game_mut() {
             if delete {
-                game.files.retain(|f| !selection.contains(&f.path));
+                game.files.retain(|f| !selection.contains(&f.key()));
             } else {
                 for f in game
                     .files
                     .iter_mut()
-                    .filter(|f| selection.contains(&f.path))
+                    .filter(|f| selection.contains(&f.key()))
                 {
                     f.sync = SyncState::LocalOnly;
                 }

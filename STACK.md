@@ -6,7 +6,7 @@
 
 ## Kickoff Decisions
 
-- Preset: desktop app. Phase 1 (UI on mock data) is done. The user rejected mock data in the app: it must show the real library. Phase 2 (current) reads real data, read-only; writes come next.
+- Preset: desktop app. Phase 1 (UI on mock data) is done. The user rejected mock data in the app: it must show the real library. Phase 2 read real data. Phase 3 (current, asked for on 2026-12-07) writes: achievements, stats and cloud files, with automatic backups.
 - UI: light and dark following the system, manual toggle; WCAG 2.2 AA; languages pt-BR and en (switchable at runtime).
 - Steam debug mode: the app automates `-cef-enable-debugging` (permanent marker file in the Steam folder, or restart Steam with the flag), plus a launcher script.
 - Tests: critical parts. Lint and format: `cargo fmt` + `cargo clippy -D warnings`. CI: not yet (no remote).
@@ -19,7 +19,8 @@
 
 - Rust (edition 2024), eframe/egui 0.38, egui_extras (tables), egui-phosphor (icons).
 - Real data: `src/library.rs` + `src/vdf.rs` read the Steam folder (text and binary VDF, appinfo.vdf). `worker/` (`rerun-worker`, steamworks-rs 0.13) reads one game's achievements and stats through the Steam client; `src/live.rs` runs it and merges the result.
-- Later phases: writes through the worker, tungstenite (Steam CEF DevTools on 127.0.0.1:8080) for the full cloud file list.
+- Writes: `src/ops.rs` (apply, upload, download, backup, delete, forget) runs worker commands (`read`, `apply`, `cloud_read`, `cloud_write`, `cloud_delete`, `cloud_forget`; JSON on stdin) on a background job.
+- `src/cdp.rs`: Steam CEF DevTools on 127.0.0.1:8080 (tungstenite, plain HTTP) runs a `fetch` of `store.steampowered.com/account/remotestorageapp` in a store page for the full cloud list and download links (ureq). File dialogs: rfd.
 
 ## Commands
 

@@ -72,9 +72,20 @@ pub struct CloudFile {
     pub size: u64,
     pub modified: Date,
     pub sync: SyncState,
+    /// Steam's root id: 0 is the Steam Cloud API folder, others are Auto-Cloud folders.
+    pub root_id: i64,
+    /// Where the file is on this computer, when the root folder is known.
+    pub local: Option<std::path::PathBuf>,
+    /// Download link from Steam's cloud web page, when it was loaded.
+    pub url: Option<String>,
 }
 
 impl CloudFile {
+    /// Identifies a file across roots: the same path can exist in several roots.
+    pub fn key(&self) -> String {
+        format!("{}\u{1f}{}", self.root_id, self.path)
+    }
+
     pub fn file_name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
     }
@@ -97,6 +108,8 @@ pub struct Achievement {
     pub hidden: bool,
     /// Share of players who unlocked it, 0–100, when known.
     pub global_percent: Option<f32>,
+    /// Only the game's servers may change it (schema permission bits).
+    pub protected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,6 +124,8 @@ pub struct Stat {
     pub name: String,
     pub value: StatValue,
     pub increment_only: bool,
+    /// Only the game's servers may change it (schema permission bits).
+    pub protected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +184,9 @@ mod tests {
             size,
             modified: Date::new(2026, 1, 2, 3, 4),
             sync,
+            root_id: 1,
+            local: None,
+            url: None,
         }
     }
 

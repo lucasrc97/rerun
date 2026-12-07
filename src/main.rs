@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cdp;
 #[cfg(feature = "devshot")]
 mod devshot;
 mod i18n;
@@ -9,6 +10,7 @@ mod live;
 #[cfg_attr(not(feature = "devshot"), allow(dead_code))]
 mod mock;
 mod model;
+mod ops;
 mod steam;
 mod theme;
 mod ui;

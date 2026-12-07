@@ -146,20 +146,32 @@ impl RerunApp {
                 ui.label(small_muted(ui, icon_text(icon::CLOUD, &text)));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (badge, color) = if self.is_demo() {
-                    (s.demo_badge, p.warning)
-                } else {
-                    (s.read_only_badge, p.on_surface_muted)
-                };
-                let text = RichText::new(icon_text(icon::INFO, badge))
-                    .small()
-                    .color(color);
                 if self.is_demo() {
-                    ui.label(text);
-                } else {
-                    // A button so keyboard and screen-reader users reach the explanation too.
-                    ui.add(egui::Button::new(text).frame(false))
-                        .on_hover_text(s.read_only_hint);
+                    ui.label(
+                        RichText::new(icon_text(icon::INFO, s.demo_badge))
+                            .small()
+                            .color(p.warning),
+                    );
+                } else if let Some(job) = &self.job {
+                    let text = i18n::fmt(s.job_running, &[("action", self.job_label(job.kind))]);
+                    ui.label(small_muted(ui, text));
+                    ui.add(egui::Spinner::new());
+                } else if let Some(dir) = crate::ops::backups_root()
+                    && ui
+                        .add(
+                            egui::Button::new(small_muted(
+                                ui,
+                                icon_text(icon::FOLDER_OPEN, s.open_backups),
+                            ))
+                            // Hover and focus get a frame, so the link shows it is one.
+                            .frame(true)
+                            .frame_when_inactive(false),
+                        )
+                        .on_hover_text(dir.display().to_string())
+                        .clicked()
+                {
+                    let _ = std::fs::create_dir_all(&dir);
+                    widgets::open_external(&dir.display().to_string());
                 }
                 if self.preview != Preview::Normal {
                     ui.separator();

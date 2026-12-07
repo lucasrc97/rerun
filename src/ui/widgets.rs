@@ -440,3 +440,13 @@ pub fn focus_ring(ui: &Ui, response: &Response) {
         );
     }
 }
+
+/// Opens a folder or a `steam://` link with the system handler (Explorer on Windows).
+pub fn open_external(target: &str) {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(target).spawn();
+}

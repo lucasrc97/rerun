@@ -4,9 +4,10 @@ use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, Stroke, Ui};
 use egui_phosphor::regular as icon;
 
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{AchFilter, AchSort, Dialog, RerunApp, ToastKind};
+use crate::app::{AchFilter, AchSort, Dialog, JobKind, RerunApp, ToastKind};
 use crate::i18n;
 use crate::model::{Achievement, Date, StatValue};
+use crate::ops;
 use crate::theme::{radius, size, space};
 
 const RARITY_W: f32 = 170.0;
@@ -32,6 +33,7 @@ impl RerunApp {
             .map(|g| {
                 g.achievements
                     .iter()
+                    .filter(|a| !a.protected)
                     .map(|a| (a.id.clone(), a.unlocked))
                     .collect()
             })
@@ -177,21 +179,44 @@ impl RerunApp {
     }
 
     /// Lock all, unlock all and search, laid out right to left.
-    fn ach_actions(&mut self, ui: &mut Ui, total: usize, unlocked_now: usize) {
+    fn ach_actions(&mut self, ui: &mut Ui, _total: usize, _unlocked_now: usize) {
         let s = self.s();
+        // Protected achievements never change, so they don't count for the bulk actions.
+        let (can_lock, can_unlock) = self
+            .current_game()
+            .map(|g| {
+                let free = g.achievements.iter().filter(|a| !a.protected);
+                let unlocked = free.clone().filter(|a| a.unlocked).count();
+                (unlocked > 0, unlocked < free.count())
+            })
+            .unwrap_or((false, false));
         if widgets::tool_button_danger(
             ui,
             icon::LOCK,
             s.lock_all,
-            unlocked_now > 0,
-            s.confirm_lock_all_title,
+            can_lock,
+            if can_lock {
+                s.confirm_lock_all_title
+            } else {
+                s.only_protected_left
+            },
         )
         .clicked()
         {
             self.dialog = Some(Dialog::LockAll);
         }
-        if widgets::tool_button(ui, icon::LOCK_OPEN, s.unlock_all, unlocked_now < total, "")
-            .clicked()
+        if widgets::tool_button(
+            ui,
+            icon::LOCK_OPEN,
+            s.unlock_all,
+            can_unlock,
+            if can_unlock {
+                ""
+            } else {
+                s.only_protected_left
+            },
+        )
+        .clicked()
         {
             self.stage_all_achievements(true);
         }
@@ -257,6 +282,10 @@ impl RerunApp {
                             if a.hidden {
                                 widgets::badge(ui, icon::EYE_SLASH, s.hidden, p.on_surface_muted);
                             }
+                            if a.protected {
+                                widgets::badge(ui, icon::SHIELD, s.protected, p.on_surface_muted)
+                                    .on_hover_text(s.protected_hint);
+                            }
                             if pending {
                                 let (g, t) = if state {
                                     (icon::LOCK_OPEN, s.will_unlock)
@@ -272,12 +301,20 @@ impl RerunApp {
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = format!(
+                        let mut label = format!(
                             "{}: {}",
                             a.name,
                             if state { s.ach_unlocked } else { s.ach_locked }
                         );
-                        widgets::toggle(ui, &mut new_state, &label);
+                        if a.protected {
+                            // Screen readers hear why the switch is disabled.
+                            label = format!("{label}, {}", s.protected);
+                        }
+                        // Server-only achievements cannot be changed (SAM's rule).
+                        ui.add_enabled_ui(!a.protected, |ui| {
+                            widgets::toggle(ui, &mut new_state, &label)
+                                .on_disabled_hover_text(s.protected_hint);
+                        });
                         ui.add_space(space::SM);
                         let block = egui::vec2(RARITY_W, size::ICON_ROW);
                         ui.allocate_ui_with_layout(block, Layout::top_down(Align::Min), |ui| {
@@ -323,18 +360,20 @@ impl RerunApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(icon::INFO).color(p.primary));
                     ui.label(RichText::new(s.pending_changes.fmt(n, &[])).strong());
-                    if !self.is_demo() {
-                        ui.label(widgets::small_muted(ui, s.read_only_short));
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // With real data nothing can be sent yet: say so where the action is.
-                        let can_apply = self.is_demo();
+                        // One change at a time; the button waits for the running one.
+                        let busy = self.job.is_some();
+                        let steam_up = self.steam_up();
                         let apply = widgets::primary_button(
                             ui,
                             &icon_text(icon::CHECK, s.apply_changes),
-                            can_apply,
+                            !busy && steam_up,
                         )
-                        .on_disabled_hover_text(s.read_only_hint);
+                        .on_disabled_hover_text(if busy {
+                            s.job_busy
+                        } else {
+                            s.steam_needed
+                        });
                         if apply.clicked() {
                             self.dialog = Some(Dialog::Apply);
                         }
@@ -352,12 +391,23 @@ impl RerunApp {
             });
     }
 
-    /// Demo: writes staged changes into the mock data. With real data nothing is sent
-    /// yet, and the changes stay staged.
-    pub(crate) fn apply_pending(&mut self) {
+    /// Sends staged changes to Steam; they stay staged until Steam confirms. In the demo,
+    /// writes them into the mock data.
+    pub(crate) fn apply_pending(&mut self, ctx: &egui::Context) {
         if !self.is_demo() {
-            let label = self.s().apply_changes;
-            self.demo_toast(label);
+            let ach: Vec<(String, bool)> = self
+                .pending_ach
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            let stats: Vec<(String, StatValue)> = self
+                .pending_stats
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            self.start_job(ctx, JobKind::Apply, false, move |t| {
+                ops::apply(t, &ach, &stats)
+            });
             return;
         }
         let ach = std::mem::take(&mut self.pending_ach);
@@ -385,7 +435,7 @@ impl RerunApp {
             .map(|g| {
                 g.stats
                     .iter()
-                    .filter(|st| !st.increment_only)
+                    .filter(|st| !st.increment_only && !st.protected)
                     .map(|st| (st.id.clone(), st.value))
                     .collect()
             })

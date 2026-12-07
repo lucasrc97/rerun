@@ -9,6 +9,9 @@ fn f(path: &str, root: &str, size: u64, modified: Date, sync: SyncState) -> Clou
         size,
         modified,
         sync,
+        root_id: 1,
+        local: None,
+        url: None,
     }
 }
 
@@ -28,6 +31,7 @@ fn a(
         unlocked_at: unlocked,
         hidden,
         global_percent: Some(pct),
+        protected: false,
     }
 }
 
@@ -37,6 +41,7 @@ fn s(id: &str, name: &str, value: StatValue, increment_only: bool) -> Stat {
         name: name.into(),
         value,
         increment_only,
+        protected: false,
     }
 }
 
