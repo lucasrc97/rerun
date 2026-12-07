@@ -1,5 +1,5 @@
 [package]
-name = "hangar"
+name = "rerun"
 version = "0.1.0"
 edition = "2024"
 description = "Manage Steam cloud saves and achievements"
@@ -10,6 +10,8 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "pers
 egui_extras = "0.38"
 egui-phosphor = "0.15"
 regex = "1"
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
@@ -23,3 +25,6 @@ winreg = "0.56"
 [profile.release]
 lto = "thin"
 strip = true
+
+[workspace]
+members = ["worker"]
