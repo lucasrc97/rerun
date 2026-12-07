@@ -1,0 +1,25 @@
+[package]
+name = "hangar"
+version = "0.1.0"
+edition = "2024"
+description = "Manage Steam cloud saves and achievements"
+publish = false
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "persistence", "default_fonts", "accesskit", "clipboard", "links", "wayland", "x11"] }
+egui_extras = "0.38"
+egui-phosphor = "0.15"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[features]
+# Development only: render a screen and save it as PNG (see src/devshot.rs).
+devshot = ["dep:image"]
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[profile.release]
+lto = "thin"
+strip = true
