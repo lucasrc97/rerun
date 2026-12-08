@@ -1,4 +1,4 @@
-//! Design tokens from DESIGN.md. Views read colors and sizes only from here.
+//! Design tokens from docs/DESIGN.md. Views read colors and sizes only from here.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextStyle, Theme, Visuals,
