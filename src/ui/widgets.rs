@@ -1,4 +1,4 @@
-//! Shared components from DESIGN.md "Components".
+//! Shared components from docs/DESIGN.md "Components".
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Response, RichText, Sense, Stroke,
