@@ -13,8 +13,9 @@ use crate::i18n::{Lang, Strings};
 use crate::library::{self, Library};
 use crate::live::{self, LiveError, ReadResult};
 use crate::mock;
-use crate::model::{Game, StatValue};
-use crate::ops::{Outcome, Target};
+use crate::model::{Achievement, Game, Stat, StatValue};
+use crate::ops::{self, Outcome, Target};
+use crate::queue::{ApplyQueue, Batch};
 use crate::steam::{SteamMonitor, SteamState};
 use crate::theme::{self, size, space};
 
@@ -208,6 +209,10 @@ pub struct RerunApp {
     pub web: BTreeMap<u32, WebState>,
     /// The change to Steam data that is running, if any; one at a time.
     pub job: Option<Job>,
+    /// Confirmed achievement and stat changes, sent one batch at a time.
+    applies: ApplyQueue,
+    /// Games whose running read started before a change was stored, so it must run again.
+    stale_reads: BTreeSet<u32>,
     /// An "Open by App ID" lookup running in the background.
     pub app_id_load: Option<(u32, Receiver<Option<Game>>)>,
     pub empty_game: Game,
@@ -294,6 +299,8 @@ impl RerunApp {
             ach_search: String::new(),
             ach_filter: AchFilter::All,
             ach_sort: AchSort::Name,
+            applies: ApplyQueue::default(),
+            stale_reads: BTreeSet::new(),
             pending_ach: BTreeMap::new(),
             pending_stats: BTreeMap::new(),
             dialog: None,
@@ -368,6 +375,26 @@ impl RerunApp {
 
     pub fn pending_count(&self) -> usize {
         self.pending_ach.len() + self.pending_stats.len()
+    }
+
+    /// How many confirmed changes to the current game Steam has not stored yet.
+    pub fn applying_count(&self) -> usize {
+        self.current_game()
+            .map_or(0, |g| self.applies.count(g.app_id))
+    }
+
+    /// The state an achievement of the current game has once queued changes are stored.
+    pub fn base_achievement(&self, a: &Achievement) -> bool {
+        self.current_game()
+            .and_then(|g| self.applies.achievement(g.app_id, &a.id))
+            .unwrap_or(a.unlocked)
+    }
+
+    /// The value a stat of the current game has once queued changes are stored.
+    pub fn base_stat(&self, st: &Stat) -> StatValue {
+        self.current_game()
+            .and_then(|g| self.applies.stat(g.app_id, &st.id))
+            .unwrap_or(st.value)
     }
 
     pub fn is_demo(&self) -> bool {
@@ -462,7 +489,7 @@ impl RerunApp {
         self.live.insert(game.app_id, state);
     }
 
-    fn poll_live(&mut self) {
+    fn poll_live(&mut self, ctx: &egui::Context) {
         let mut finished = Vec::new();
         for (id, state) in &self.live {
             if let Live::Loading(rx) = state
@@ -473,7 +500,10 @@ impl RerunApp {
         }
         for (id, result) in finished {
             let ReadResult { worker, web } = result;
+            let stale = self.stale_reads.remove(&id);
             let state = match worker {
+                // Its values may predate the stored changes: keep ours and read again.
+                Ok(_) if stale => Live::Done,
                 Ok(out) => {
                     if let Some(game) = self.games.iter_mut().find(|g| g.app_id == id) {
                         live::merge(game, out);
@@ -503,6 +533,14 @@ impl RerunApp {
                 }
             }
             self.live.insert(id, state);
+            if stale {
+                if self.current_game().is_some_and(|g| g.app_id == id) {
+                    self.start_live(ctx, true);
+                } else {
+                    // Read when the game is selected again.
+                    self.live.remove(&id);
+                }
+            }
         }
     }
 
@@ -512,6 +550,15 @@ impl RerunApp {
             || matches!(
                 self.steam.state(),
                 SteamState::RunningNoDebug | SteamState::DebugReady
+            )
+    }
+
+    /// Whether confirmed changes can be sent now or as soon as Steam finishes starting.
+    pub fn can_apply(&self) -> bool {
+        self.steam_up()
+            || matches!(
+                self.steam.state(),
+                SteamState::Checking | SteamState::Restarting
             )
     }
 
@@ -544,6 +591,19 @@ impl RerunApp {
             account_id: self.account_id(),
             s: self.s(),
         };
+        self.spawn_job(ctx, kind, restart_after, target, work);
+        true
+    }
+
+    fn spawn_job(
+        &mut self,
+        ctx: &egui::Context,
+        kind: JobKind,
+        restart_after: bool,
+        target: Target,
+        work: impl FnOnce(&Target) -> Outcome + Send + 'static,
+    ) {
+        let app_id = target.app_id;
         let (tx, rx) = std::sync::mpsc::channel();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
@@ -556,7 +616,93 @@ impl RerunApp {
             restart_after,
             rx,
         });
-        true
+    }
+
+    /// Queues the staged changes of the current game, leaving the pending bar free for more.
+    pub fn queue_pending(&mut self, ctx: &egui::Context) {
+        let Some(app_id) = self.current_game().map(|g| g.app_id) else {
+            return;
+        };
+        if self.pending_count() == 0 {
+            return;
+        }
+        self.applies.push(Batch {
+            app_id,
+            account_id: self.account_id(),
+            ach: std::mem::take(&mut self.pending_ach),
+            stats: std::mem::take(&mut self.pending_stats),
+        });
+        self.send_next_apply(ctx);
+    }
+
+    /// Sends the next queued batch when no other change runs and Steam is up. Runs every
+    /// frame; when Steam is closed, the changes go back to the pending bar.
+    fn send_next_apply(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() || !self.applies.has_waiting() {
+            return;
+        }
+        if !self.can_apply() {
+            for batch in self.applies.take_waiting() {
+                self.restage(batch);
+            }
+            let text = self.s().steam_needed;
+            self.toast(ToastKind::Error, text);
+            return;
+        }
+        if !self.steam_up() {
+            return;
+        }
+        let Some(batch) = self.applies.start_next() else {
+            return;
+        };
+        let target = Target {
+            app_id: batch.app_id,
+            account_id: batch.account_id,
+            s: self.s(),
+        };
+        let ach: Vec<_> = batch.ach.into_iter().collect();
+        let stats: Vec<_> = batch.stats.into_iter().collect();
+        self.spawn_job(ctx, JobKind::Apply, false, target, move |t| {
+            ops::apply(t, &ach, &stats)
+        });
+    }
+
+    /// Puts changes Steam did not store back in the pending bar, unless the user changed
+    /// the same item since or moved to another game.
+    fn restage(&mut self, batch: Batch) {
+        if self.current_game().is_none_or(|g| g.app_id != batch.app_id) {
+            return;
+        }
+        for (id, want) in batch.ach {
+            if self.applies.achievement(batch.app_id, &id).is_none() {
+                self.pending_ach.entry(id).or_insert(want);
+            }
+        }
+        for (id, want) in batch.stats {
+            if self.applies.stat(batch.app_id, &id).is_none() {
+                self.pending_stats.entry(id).or_insert(want);
+            }
+        }
+        self.prune_pending();
+    }
+
+    /// Records what Steam stored, restages the rest, and reads the game again.
+    fn finish_apply(&mut self, ctx: &egui::Context, outcome: &Outcome) {
+        let Some(mut batch) = self.applies.finish() else {
+            return;
+        };
+        let app_id = batch.app_id;
+        if let Some(game) = self.games.iter_mut().find(|g| g.app_id == app_id) {
+            take_stored(game, &mut batch, &outcome.done_ids);
+        }
+        self.restage(batch);
+        if matches!(self.live.get(&app_id), Some(Live::Loading(_))) {
+            self.stale_reads.insert(app_id);
+        } else if self.applies.count(app_id) == 0
+            && self.current_game().is_some_and(|g| g.app_id == app_id)
+        {
+            self.start_live(ctx, true);
+        }
     }
 
     fn poll_job(&mut self, ctx: &egui::Context) {
@@ -573,13 +719,8 @@ impl RerunApp {
         let backup = matches!(kind, JobKind::Delete | JobKind::Upload);
         let (toast_kind, text) = job_summary(s, label, &outcome, backup);
         self.toast(toast_kind, text);
-        // Only what Steam confirmed leaves the pending bar, and only for the game it was
-        // applied to: rejected items and anything staged since stay.
-        if kind == JobKind::Apply && self.current_game().is_some_and(|g| g.app_id == app_id) {
-            for id in &outcome.done_ids {
-                self.pending_ach.remove(id);
-                self.pending_stats.remove(id);
-            }
+        if kind == JobKind::Apply {
+            self.finish_apply(ctx, &outcome);
         }
         let changed_files = matches!(kind, JobKind::Upload | JobKind::Delete | JobKind::Forget);
         if changed_files && outcome.done > 0 {
@@ -591,9 +732,6 @@ impl RerunApp {
             }
             // The library re-reads remotecache.vdf and the disk; the live read follows.
             self.reload_library(ctx);
-        } else if kind == JobKind::Apply && self.current_game().is_some_and(|g| g.app_id == app_id)
-        {
-            self.start_live(ctx, true);
         }
     }
 
@@ -621,14 +759,18 @@ impl RerunApp {
             .filter(|(id, want)| {
                 game.achievements
                     .iter()
-                    .any(|a| &a.id == id && a.unlocked != *want)
+                    .any(|a| &a.id == id && self.base_achievement(a) != *want)
             })
             .collect();
         let stats: BTreeMap<String, StatValue> = self
             .pending_stats
             .clone()
             .into_iter()
-            .filter(|(id, want)| game.stats.iter().any(|s| &s.id == id && s.value != *want))
+            .filter(|(id, want)| {
+                game.stats
+                    .iter()
+                    .any(|s| &s.id == id && self.base_stat(s) != *want)
+            })
             .collect();
         self.pending_ach = ach;
         self.pending_stats = stats;
@@ -808,6 +950,25 @@ impl RerunApp {
     }
 }
 
+/// Moves the changes Steam confirmed from `batch` into `game`, so the new state shows
+/// before the next read. What stays in `batch` was not stored.
+fn take_stored(game: &mut Game, batch: &mut Batch, done: &[String]) {
+    for id in done {
+        if let Some(state) = batch.ach.remove(id)
+            && let Some(a) = game.achievements.iter_mut().find(|a| &a.id == id)
+        {
+            a.unlocked = state;
+            // The read that follows brings the date.
+            a.unlocked_at = None;
+        }
+        if let Some(value) = batch.stats.remove(id)
+            && let Some(st) = game.stats.iter_mut().find(|s| &s.id == id)
+        {
+            st.value = value;
+        }
+    }
+}
+
 fn system_lang() -> Lang {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
@@ -837,9 +998,10 @@ impl eframe::App for RerunApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_library();
-        self.poll_live();
+        self.poll_live(&ctx);
         self.poll_app_id();
         self.poll_job(&ctx);
+        self.send_next_apply(&ctx);
         self.start_live(&ctx, false);
         self.handle_steam_errors();
         self.auto_debug();
@@ -956,4 +1118,50 @@ pub fn toast_expired(t: &Toast) -> bool {
     }
     let extra = Duration::from_millis(60 * t.text.chars().count() as u64);
     t.created.elapsed() > TOAST_DURATION + extra
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_confirmed_changes_reach_the_game() {
+        let achievement = |id: &str| Achievement {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            unlocked: false,
+            unlocked_at: None,
+            hidden: false,
+            global_percent: None,
+            protected: false,
+        };
+        let mut game = Game {
+            app_id: 10,
+            name: "Test".into(),
+            playtime_hours: 0,
+            cloud_quota: None,
+            files: Vec::new(),
+            achievements: vec![achievement("A"), achievement("B")],
+            stats: vec![Stat {
+                id: "kills".into(),
+                name: "Kills".into(),
+                value: StatValue::Int(1),
+                increment_only: false,
+                protected: false,
+            }],
+        };
+        let mut batch = Batch {
+            app_id: 10,
+            account_id: None,
+            ach: BTreeMap::from([("A".into(), true), ("B".into(), true)]),
+            stats: BTreeMap::from([("kills".into(), StatValue::Int(7))]),
+        };
+        take_stored(&mut game, &mut batch, &["A".into(), "kills".into()]);
+        assert!(game.achievements[0].unlocked);
+        assert!(!game.achievements[1].unlocked);
+        assert_eq!(game.stats[0].value, StatValue::Int(7));
+        assert_eq!(batch.ach.keys().collect::<Vec<_>>(), ["B"]);
+        assert!(batch.stats.is_empty());
+    }
 }

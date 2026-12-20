@@ -189,6 +189,7 @@ pub struct Strings {
 
     // Pending changes
     pub pending_changes: Plural,
+    pub applying_changes: Plural,
     pub discard: &'static str,
     pub apply_changes: &'static str,
 
@@ -411,6 +412,10 @@ pub static EN: Strings = Strings {
     pending_changes: Plural {
         one: "{n} change not applied",
         other: "{n} changes not applied",
+    },
+    applying_changes: Plural {
+        one: "Applying {n} change…",
+        other: "Applying {n} changes…",
     },
     discard: "Discard",
     apply_changes: "Apply changes",
@@ -650,6 +655,10 @@ pub static PT_BR: Strings = Strings {
     pending_changes: Plural {
         one: "{n} alteração não aplicada",
         other: "{n} alterações não aplicadas",
+    },
+    applying_changes: Plural {
+        one: "Aplicando {n} alteração…",
+        other: "Aplicando {n} alterações…",
     },
     discard: "Descartar",
     apply_changes: "Aplicar alterações",

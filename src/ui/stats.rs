@@ -33,7 +33,13 @@ impl RerunApp {
         let stats: Vec<Stat> = self
             .current_game()
             .map(|g| g.stats.clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut st| {
+                st.value = self.base_stat(&st);
+                st
+            })
+            .collect();
         if stats.is_empty() {
             widgets::empty_state(
                 ui,
@@ -71,7 +77,7 @@ impl RerunApp {
         });
 
         let allow_decrease = self.settings.allow_stat_decrease;
-        let bar_h = if self.pending_count() > 0 {
+        let bar_h = if self.pending_count() + self.applying_count() > 0 {
             size::PENDING_BAR_H
         } else {
             0.0
