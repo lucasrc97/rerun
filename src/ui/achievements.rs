@@ -4,10 +4,9 @@ use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, Stroke, Ui};
 use egui_phosphor::regular as icon;
 
 use super::widgets::{self, icon_text, pal, small_muted};
-use crate::app::{AchFilter, AchSort, Dialog, JobKind, RerunApp, ToastKind};
+use crate::app::{AchFilter, AchSort, Dialog, RerunApp, ToastKind};
 use crate::i18n;
 use crate::model::{Achievement, Date, StatValue};
-use crate::ops;
 use crate::theme::{radius, size, space};
 
 const RARITY_W: f32 = 170.0;
@@ -15,7 +14,10 @@ const TOOLBAR_ONE_ROW_W: f32 = 900.0;
 
 impl RerunApp {
     fn effective_unlocked(&self, a: &Achievement) -> bool {
-        self.pending_ach.get(&a.id).copied().unwrap_or(a.unlocked)
+        self.pending_ach
+            .get(&a.id)
+            .copied()
+            .unwrap_or_else(|| self.base_achievement(a))
     }
 
     /// Stages a new state; staging the original state removes the change.
@@ -34,7 +36,7 @@ impl RerunApp {
                 g.achievements
                     .iter()
                     .filter(|a| !a.protected)
-                    .map(|a| (a.id.clone(), a.unlocked))
+                    .map(|a| (a.id.clone(), self.base_achievement(a)))
                     .collect()
             })
             .unwrap_or_default();
@@ -91,6 +93,10 @@ impl RerunApp {
             .map(|g| g.achievements.clone())
             .unwrap_or_default()
             .into_iter()
+            .map(|mut a| {
+                a.unlocked = self.base_achievement(&a);
+                a
+            })
             .filter(|a| {
                 let state = self.effective_unlocked(a);
                 (q.is_empty()
@@ -117,7 +123,7 @@ impl RerunApp {
             }
         }
 
-        let bar_h = if self.pending_count() > 0 {
+        let bar_h = if self.pending_count() + self.applying_count() > 0 {
             size::PENDING_BAR_H
         } else {
             0.0
@@ -186,7 +192,7 @@ impl RerunApp {
             .current_game()
             .map(|g| {
                 let free = g.achievements.iter().filter(|a| !a.protected);
-                let unlocked = free.clone().filter(|a| a.unlocked).count();
+                let unlocked = free.clone().filter(|a| self.base_achievement(a)).count();
                 (unlocked > 0, unlocked < free.count())
             })
             .unwrap_or((false, false));
@@ -344,7 +350,8 @@ impl RerunApp {
     /// Bottom bar with the count of staged changes, shared by achievements and stats.
     pub(crate) fn pending_bar(&mut self, ui: &mut Ui) {
         let n = self.pending_count();
-        if n == 0 {
+        let applying = self.applying_count();
+        if n + applying == 0 {
             return;
         }
         let s = self.s();
@@ -358,22 +365,26 @@ impl RerunApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon::INFO).color(p.primary));
-                    ui.label(RichText::new(s.pending_changes.fmt(n, &[])).strong());
+                    if n > 0 {
+                        ui.label(RichText::new(icon::INFO).color(p.primary));
+                        ui.label(RichText::new(s.pending_changes.fmt(n, &[])).strong());
+                    }
+                    if applying > 0 {
+                        ui.add(egui::Spinner::new().size(space::MD));
+                        ui.label(s.applying_changes.fmt(applying, &[]));
+                    }
+                    if n == 0 {
+                        return;
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // One change at a time; the button waits for the running one.
-                        let busy = self.job.is_some();
-                        let steam_up = self.steam_up();
+                        // Never waits for a running change: confirmed ones are queued.
+                        let can_apply = self.can_apply();
                         let apply = widgets::primary_button(
                             ui,
                             &icon_text(icon::CHECK, s.apply_changes),
-                            !busy && steam_up,
+                            can_apply,
                         )
-                        .on_disabled_hover_text(if busy {
-                            s.job_busy
-                        } else {
-                            s.steam_needed
-                        });
+                        .on_disabled_hover_text(s.steam_needed);
                         if apply.clicked() {
                             self.dialog = Some(Dialog::Apply);
                         }
@@ -391,23 +402,11 @@ impl RerunApp {
             });
     }
 
-    /// Sends staged changes to Steam; they stay staged until Steam confirms. In the demo,
-    /// writes them into the mock data.
+    /// Queues staged changes for Steam; what Steam does not store comes back to the pending
+    /// bar. In the demo, writes them into the mock data.
     pub(crate) fn apply_pending(&mut self, ctx: &egui::Context) {
         if !self.is_demo() {
-            let ach: Vec<(String, bool)> = self
-                .pending_ach
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect();
-            let stats: Vec<(String, StatValue)> = self
-                .pending_stats
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect();
-            self.start_job(ctx, JobKind::Apply, false, move |t| {
-                ops::apply(t, &ach, &stats)
-            });
+            self.queue_pending(ctx);
             return;
         }
         let ach = std::mem::take(&mut self.pending_ach);
@@ -438,7 +437,7 @@ impl RerunApp {
                     .filter(|st| {
                         (!st.increment_only || self.settings.allow_stat_decrease) && !st.protected
                     })
-                    .map(|st| (st.id.clone(), st.value))
+                    .map(|st| (st.id.clone(), self.base_stat(st)))
                     .collect()
             })
             .unwrap_or_default();

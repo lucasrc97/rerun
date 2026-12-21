@@ -20,6 +20,7 @@
 - Rust with eframe/egui: a native, single-binary desktop UI with no web runtime; egui_extras for tables, egui-phosphor for icons.
 - Real data: `src/library.rs` + `src/vdf.rs` read the Steam folder (text and binary VDF, appinfo.vdf). `worker/` (`rerun-worker`, steamworks-rs) reads one game's achievements and stats through the Steam client; `src/live.rs` runs it and merges the result.
 - Writes: `src/ops.rs` (apply, upload, download, backup, delete, forget) runs worker commands (`read`, `apply`, `cloud_read`, `cloud_write`, `cloud_delete`, `cloud_forget`; JSON on stdin) on a background job.
+- Applying never blocks the UI: `src/queue.rs` queues confirmed achievement and stat changes and sends one batch at a time; what Steam does not store returns to the pending bar.
 - `src/cdp.rs`: Steam CEF DevTools on 127.0.0.1:8080 (tungstenite, plain HTTP) runs a `fetch` of `store.steampowered.com/account/remotestorageapp` in a store page for the full cloud list and download links (ureq). File dialogs: rfd.
 
 ## Sources

@@ -1,6 +1,6 @@
 [package]
 name = "rerun-worker"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 description = "Helper process for rerun: reads one game's achievements and stats through the Steam client"

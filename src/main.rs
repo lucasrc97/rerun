@@ -11,6 +11,7 @@ mod live;
 mod mock;
 mod model;
 mod ops;
+mod queue;
 mod steam;
 mod theme;
 mod ui;
